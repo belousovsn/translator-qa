@@ -47,6 +47,7 @@ const BASE_URL = (process.env.TEST_BASE_URL ?? 'https://test.memdecks.com').repl
 const DATA = path.resolve(process.env.QA_AGENTS_HOME ?? path.join(here, '.data'));
 const MAX_ACTIONS = Number(flagValue('max-actions') ?? 60);
 const RUN_TIMEOUT_MS = 50 * 60 * 1000;
+const MCP_TOOL_TIMEOUT_MS = 3 * 60 * 1000;
 
 const log = (...m) => console.log(new Date().toISOString().slice(11, 19), ...m);
 
@@ -186,6 +187,9 @@ async function runPersona(base, deploy = null, release = null) {
     cwd: runDir,
     logFile: path.join(runDir, 'stream.jsonl'),
     timeoutMs: RUN_TIMEOUT_MS,
+    // A frozen page used to hold one browser call for the CLI's default 30 minutes.
+    // Three minutes lets the persona notice, record it and finish the report.
+    env: { MCP_TOOL_TIMEOUT: String(MCP_TOOL_TIMEOUT_MS) },
     args: [
       '--mcp-config', mcpConfig,
       '--strict-mcp-config',
