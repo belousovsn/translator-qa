@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { isRunnable } from './personas.mjs';
+import { describeSnapshot } from './accounts.mjs';
 import { isShown, mergeFindings, VERDICTS } from './verify.mjs';
 import { decisionFor, DECISIONS, loadKnowledge } from './knowledge.mjs';
 
@@ -83,6 +84,14 @@ const fmtDate = (iso) => {
   return d.toLocaleString('ru-RU', { timeZone: 'Asia/Yerevan', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 };
 
+/** The account state the run started from; without it a finding on a living account cannot be reproduced. */
+function accountBlock(snapshot) {
+  if (!snapshot) return '';
+  if (snapshot.FRESH) return '<div class="deploy"><strong>Аккаунт:</strong> новый, заведён перед прогоном и удалён после.</div>';
+  const lines = describeSnapshot(snapshot);
+  return lines.length ? `<div class="deploy"><strong>Аккаунт на старте:</strong><ul>${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul></div>` : '';
+}
+
 function renderRun(run, i, k = { items: [] }) {
   const open = i === 0 ? ' open' : '';
   const { meta, report: r } = run;
@@ -94,6 +103,7 @@ function renderRun(run, i, k = { items: [] }) {
     <strong>${esc(fmtDate(meta.startedAt))}</strong>
     <span class="badge s-${esc(meta.status)}">${esc(STATUS[meta.status] ?? meta.status)}</span>
     ${meta.deploy ? `<span class="badge">после деплоя ${esc(meta.deploy.shas.map((x) => x.slice(0, 7)).join(', '))}</span>` : ''}
+    ${meta.release ? `<span class="badge">релиз PR #${esc(meta.release.pr)}</span>` : ''}
     <span class="muted">${minutes != null ? `${minutes} мин · ` : ''}${meta.numTurns ?? '?'} ходов · ${esc(meta.model)} · зерно ${meta.plan?.seed ?? '?'} · события: ${events}${meta.plan?.games ? ` · игры: ${meta.plan.games.mode === 'mock' ? 'мок' : 'настоящие'}, выходы ${esc(meta.plan.games.exits.join(', '))}` : ''}</span>
   </div>`;
   const links = `<div class="links">
@@ -158,6 +168,7 @@ function renderRun(run, i, k = { items: [] }) {
   return `<details class="run"${open}>
     <summary>${head}</summary>
     ${meta.deploy ? `<div class="deploy"><strong>Что поменялось:</strong> ${esc(meta.deploy.summary)}<ul>${(meta.deploy.focus ?? []).map((f) => `<li>${esc(f.area)}: ${esc(f.how)}</li>`).join('')}</ul></div>` : ''}
+    ${accountBlock(meta.account)}
     <p>${esc(r.summary)}</p>
     ${goals ? `<h4>Цели</h4><ul class="goals">${goals}</ul>` : ''}
     ${verifyNote}
@@ -275,7 +286,7 @@ details:not(.persona):not(.run) > summary::before { content:'▸ '; color:var(--
 <div class="status" id="status" hidden></div>
 ${renderPending(pendingFindings(dataDir, personas.filter(isRunnable), k))}
 ${renderKnowledge(k)}
-<div class="toolbar"><button type="button" class="primary" data-run="all">Запустить всех гостей</button><button type="button" data-all="open">Развернуть всех</button><button type="button" data-all="close">Свернуть всех</button></div>
+<div class="toolbar"><button type="button" class="primary" data-run="all">Запустить всех</button><button type="button" data-all="open">Развернуть всех</button><button type="button" data-all="close">Свернуть всех</button></div>
 ${sections}
 </main>
 <script>

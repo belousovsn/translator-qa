@@ -18,9 +18,26 @@ const PLAN_END = 'PLAN>>>';
 export function readQueue(queueDir) {
   if (!existsSync(queueDir)) return [];
   return readdirSync(queueDir)
-    .filter((f) => f.endsWith('.txt'))
+    .filter((f) => f.endsWith('.txt') && !f.startsWith('release-'))
     .sort()
     .map((f) => ({ file: f, sha: f.match(/-([0-9a-f]+)\.txt$/)?.[1] ?? '?', text: readFileSync(path.join(queueDir, f), 'utf8') }));
+}
+
+/**
+ * Release PRs (dev -> master), queued by enqueue.sh as release-<time>-pr<N>-<sha>.txt.
+ * Only the newest job per PR matters: a later push to the PR replaces the earlier run.
+ */
+export function readReleases(queueDir) {
+  if (!existsSync(queueDir)) return [];
+  const jobs = readdirSync(queueDir)
+    .filter((f) => /^release-.*-pr\d+-[0-9a-f]+\.txt$/.test(f))
+    .sort()
+    .map((f) => {
+      const [, pr, sha] = f.match(/-pr(\d+)-([0-9a-f]+)\.txt$/);
+      return { file: f, pr: Number(pr), sha, text: readFileSync(path.join(queueDir, f), 'utf8') };
+    });
+  const newest = new Map(jobs.map((j) => [j.pr, j]));
+  return jobs.map((j) => ({ ...j, superseded: newest.get(j.pr) !== j }));
 }
 
 export function dropJobs(queueDir, jobs) {
@@ -58,7 +75,7 @@ ${PLAN_START}
   "focus": [
     { "area": "Коллекция → карточка слова", "how": "открыть любую карточку и перевернуть", "why": "поменялась вёрстка обратной стороны" }
   ],
-  "personas": ["guest-ru-phone"],
+  "personas": ["novice-ru-phone"],
   "reason": "почему эти персонажи"
 }
 ${PLAN_END}

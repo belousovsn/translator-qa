@@ -1,25 +1,32 @@
 #!/usr/bin/env bash
-# Forced command of the deploy key (#747): `deploy-test` connects after a green
-# deploy and sends the commit list and diff on stdin. The script stores them in
-# the queue and starts a worker; it never runs anything the caller names.
+# Forced command of the deploy key (#747). Two callers:
+#   deploy-test, after a green deploy:   ... | ssh qa-agents@host "enqueue <sha>"
+#     stdin: commit list and diff; the planner decides who looks.
+#   qa-release, on a release PR dev -> master:  ... | ssh qa-agents@host "release <pr> <sha>"
+#     stdin: the commits of the release; every persona walks the site.
+# The script stores the job in the queue and starts a worker; it never runs
+# anything the caller names.
 #
 #   authorized_keys: command="/opt/qa-agents/agents/enqueue.sh",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 ...
-#   caller:          ... | ssh qa-agents@host "enqueue <sha>"
 set -euo pipefail
 
 QUEUE="${QA_AGENTS_QUEUE:-/var/lib/qa-agents/queue}"
-read -r verb sha extra <<<"${SSH_ORIGINAL_COMMAND:-}" || true
-if [[ "$verb" != "enqueue" || ! "$sha" =~ ^[0-9a-f]{7,40}$ || -n "${extra:-}" ]]; then
-  echo "usage: enqueue <sha>" >&2
+read -r verb a b extra <<<"${SSH_ORIGINAL_COMMAND:-}" || true
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+if [[ "$verb" == "enqueue" && "$a" =~ ^[0-9a-f]{7,40}$ && -z "${b:-}" ]]; then
+  file="$QUEUE/${stamp}-${a:0:12}.txt"
+elif [[ "$verb" == "release" && "$a" =~ ^[0-9]{1,6}$ && "${b:-}" =~ ^[0-9a-f]{7,40}$ && -z "${extra:-}" ]]; then
+  file="$QUEUE/release-${stamp}-pr${a}-${b:0:12}.txt"
+else
+  echo "usage: enqueue <sha> | release <pr> <sha>" >&2
   exit 2
 fi
 
 mkdir -p "$QUEUE"
-file="$QUEUE/$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:12}.txt"
 # The diff is capped by the sender; this cap guards the disk.
 head -c 400000 >"$file.part"
 mv "$file.part" "$file"
-echo "queued ${sha:0:12}"
+echo "queued $(basename "$file")"
 
 # The worker holds the run lock; when one is already running it picks this job
 # up when it finishes, so a busy lock is not an error.

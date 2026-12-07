@@ -188,7 +188,7 @@ ${describePastDecisions(k)}
 ${START}
 {
   "decisions": [
-    { "findings": ["guest-ru-phone/F2", "hy-veteran/F3"], "action": "create", "title": "Подвал на английском при русском интерфейсе", "problem": "…", "expected": "…", "labels": ["bug", "UI"], "reason": "…" },
+    { "findings": ["novice-ru-phone/F2", "hy-veteran/F3"], "action": "create", "title": "Подвал на английском при русском интерфейсе", "problem": "…", "expected": "…", "labels": ["bug", "UI"], "reason": "…" },
     { "findings": ["shared-laptop/F1"], "action": "duplicate", "issue": 812, "stillVisible": false, "reason": "…" },
     { "findings": ["hy-veteran/F1"], "action": "skip", "reason": "…" }
   ]

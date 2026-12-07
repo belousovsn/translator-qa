@@ -12,7 +12,21 @@ function describeAccounts(persona) {
 У тебя ${keys.length === 1 ? 'есть аккаунт' : 'есть аккаунты'}:
 ${list}
 
-Это не сами значения, а их имена. Чтобы войти, открой окно входа в приложении и введи в поле Email через browser_type ровно текст с именем почты, а в поле Password ровно текст с именем пароля. Браузер подставит настоящие значения сам, в ответах ты увидишь <secret>…</secret>. Не пытайся узнать настоящие значения и не пиши их в отчёт. Аккаунт живой: в нём уже есть карточки и прогресс, его не сбрасывают между прогонами.`;
+Это не сами значения, а их имена. Чтобы войти, открой окно входа в приложении и введи в поле Email через browser_type ровно текст с именем почты, а в поле Password ровно текст с именем пароля. Браузер подставит настоящие значения сам, в ответах ты увидишь <secret>…</secret>. Не пытайся узнать настоящие значения и не пиши их в отчёт. ${
+    persona.account === 'fresh'
+      ? 'Аккаунт новый: его завели прямо перед прогоном, в нём нет ни карточек, ни выбранных языков. После прогона он удаляется.'
+      : 'Аккаунт живой: в нём уже есть карточки и прогресс, его не сбрасывают между прогонами.'
+  }`;
+}
+
+/** What the accounts held when the run started, so the persona can tell what changed. */
+function describeAccountState(lines) {
+  if (!lines?.length) return '';
+  return `# Состояние аккаунта на старте
+
+Снято через API перед прогоном. Сверяйся с ним: если приложение показывает другое число карточек, другой язык или пропавшие колоды, это находка.
+
+${lines.map((l) => `- ${l}`).join('\n')}`;
 }
 
 export const REPORT_START = '<<<REPORT';
@@ -21,7 +35,7 @@ export const REPORT_END = 'REPORT>>>';
 // Builds the task for one persona run. The persona plays a user, performs the
 // planned environment events, judges what it sees by the shared rules, and ends
 // with one JSON report that the runner parses.
-export function buildPrompt({ persona, baseUrl, rules, accepted, plan, maxActions, focus = '' }) {
+export function buildPrompt({ persona, baseUrl, rules, accepted, plan, maxActions, focus = '', accountState = [] }) {
   return `Ты тестировщик, который играет роль пользователя приложения MemDecks на тестовом стенде ${baseUrl}. У тебя есть браузер через инструменты browser_*. Других инструментов нет и не нужно.
 
 # Твоя роль
@@ -31,6 +45,8 @@ ${persona.name}. Устройство: ${persona.device}. Язык браузе�
 ${persona.body}
 
 ${describeAccounts(persona)}
+
+${describeAccountState(accountState)}
 
 Веди себя как этот человек: выбирай путь сам, ошибайся так, как ошибался бы он, бросай то, что ему надоело бы. Ты не проверяешь заранее заданный список. Ты живёшь в приложении и замечаешь, что не так.
 

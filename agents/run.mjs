@@ -5,12 +5,12 @@
 // traces and rebuilds the page that shows them.
 //
 //   node agents/run.mjs                    every runnable persona
-//   node agents/run.mjs guest-ru-phone     one persona
+//   node agents/run.mjs novice-ru-phone     one persona
 //   options: --seed=N  --max-actions=N  --no-probe  --no-notify  --no-verify
-//   node agents/run.mjs --reverify guest-ru-phone   verify the latest run again
+//   node agents/run.mjs --reverify novice-ru-phone   verify the latest run again
 //   node agents/run.mjs --retriage hy-veteran       triage the latest runs by the board
 //   options: --no-triage   verify, but file nothing
-//   node agents/run.mjs --from-queue    diff mode: deploys queued by enqueue.sh
+//   node agents/run.mjs --from-queue    deploys and release PRs queued by enqueue.sh
 //
 // Env: TEST_BASE_URL, QA_AGENTS_HOME (data folder), QA_AGENTS_PAGE_URL,
 // CLAUDE_BIN, CLAUDE_CODE_OAUTH_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID.
@@ -24,14 +24,15 @@ import { writeMcpConfig } from './lib/browser.mjs';
 import { decide, MODELS, probeLimit, runClaude } from './lib/claude.mjs';
 import { planEvents } from './lib/events.mjs';
 import { sendTelegram, summarize } from './lib/notify.mjs';
-import { isRunnable, loadPersonas, SECRETS_FILE } from './lib/personas.mjs';
+import { ACCOUNTS, isRunnable, loadPersonas, SECRETS_FILE } from './lib/personas.mjs';
+import { createFreshAccount, deleteFreshAccount, describeSnapshot, readSecrets, snapshotAccounts, sweepFreshAccounts } from './lib/accounts.mjs';
 import { buildPrompt, extractReport } from './lib/prompt.mjs';
 import { listRuns, pendingFindings, prunableRuns, renderSite } from './lib/site.mjs';
 import { verifyRun } from './lib/verify.mjs';
 import { writeMockFiles } from './lib/game-mock.mjs';
 import { describeKnowledge, github, loadKnowledge, refreshIssues } from './lib/knowledge.mjs';
-import { readSecretValues, triageBatch } from './lib/triage.mjs';
-import { combineJobs, describeFocus, dropJobs, planDeploy, readManual, readQueue } from './lib/planner.mjs';
+import { readSecretValues, scrub, triageBatch } from './lib/triage.mjs';
+import { combineJobs, describeFocus, dropJobs, planDeploy, readManual, readQueue, readReleases } from './lib/planner.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -114,12 +115,51 @@ async function waitForLimit() {
   }
 }
 
-async function runPersona(persona, deploy = null) {
+/**
+ * Accounts for one run. A living account gets a snapshot; the novice gets a
+ * new account, whose secrets file sits next to the data folder, not in the
+ * served run folder. Returns what the run needs and a cleanup to call after it.
+ */
+async function prepareAccounts(persona) {
+  if (persona.account === 'guest') return { secretsFile: null, snapshot: null, cleanup: async () => {} };
+  if (persona.account === 'fresh') {
+    const swept = await sweepFreshAccounts().catch((e) => (log(`fresh: sweep failed, ${e.message}`), 0));
+    if (swept) log(`fresh: deleted ${swept} account(s) left by an earlier run`);
+    const secretsFile = path.join(DATA, '..', `fresh-${persona.id}.env`);
+    const account = await createFreshAccount(persona.id, secretsFile);
+    log(`${persona.id}: fresh account ${account.id}`);
+    return {
+      secretsFile,
+      snapshot: { FRESH: { fresh: true, createdAt: new Date().toISOString() } },
+      cleanup: async () => {
+        await deleteFreshAccount(account.id, secretsFile).then(
+          () => log(`${persona.id}: fresh account deleted`),
+          (e) => log(`${persona.id}: fresh account not deleted, ${e.message}`),
+        );
+      },
+    };
+  }
+  const snapshot = await snapshotAccounts(ACCOUNTS[persona.account] ?? [], readSecrets(SECRETS_FILE));
+  return { secretsFile: SECRETS_FILE, snapshot, cleanup: async () => {} };
+}
+
+async function runPersona(persona, deploy = null, release = null) {
   const startedAt = new Date().toISOString();
   const runDir = path.join(DATA, 'runs', persona.id, startedAt.replace(/[:.]/g, '-'));
   mkdirSync(runDir, { recursive: true });
   const seed = Number(flagValue('seed') ?? (Date.now() & 0x7fffffff));
   const plan = planEvents(seed);
+  let accounts;
+  try {
+    accounts = await prepareAccounts(persona);
+  } catch (e) {
+    log(`${persona.id}: accounts failed, ${e.message}`);
+    const meta = { persona: persona.id, startedAt, durationMs: 0, model: MODELS.persona, plan, status: 'error', error: `аккаунт не подготовлен: ${e.message}`, deploy: null, release };
+    writeFileSync(path.join(runDir, 'meta.json'), JSON.stringify(meta, null, 2));
+    return { persona, meta, report: null, verify: null, rel: path.relative(DATA, runDir).split(path.sep).join('/') };
+  }
+  const accountState = accounts.snapshot && !accounts.snapshot.FRESH ? describeSnapshot(accounts.snapshot) : [];
+  if (accountState.length) log(`${persona.id}: ${accountState.join(' | ')}`);
   const prompt = buildPrompt({
     persona,
     baseUrl: BASE_URL,
@@ -128,12 +168,13 @@ async function runPersona(persona, deploy = null) {
     plan,
     maxActions: MAX_ACTIONS,
     focus: deploy ? describeFocus(deploy) : '',
+    accountState,
   });
   writeFileSync(path.join(runDir, 'prompt.md'), prompt);
   writeMockFiles(runDir, BASE_URL);
-  const mcpConfig = writeMcpConfig(runDir, persona, { secretsFile: persona.account === 'guest' ? null : SECRETS_FILE });
+  const mcpConfig = writeMcpConfig(runDir, persona, { secretsFile: accounts.secretsFile });
   log(`${persona.id}: start, seed ${seed}, events ${plan.events.map((e) => e.kind).join(', ') || 'none'}, games ${plan.games.mode} ${plan.games.exits.join('/')}`);
-  setStatus('running', { persona: persona.id, name: persona.name, mode: deploy ? 'deploy' : 'manual' });
+  setStatus('running', { persona: persona.id, name: persona.name, mode: release ? 'release' : deploy ? 'deploy' : 'manual' });
 
   const r = await runClaude({
     prompt,
@@ -148,7 +189,7 @@ async function runPersona(persona, deploy = null) {
       '--allowedTools', 'mcp__browser',
       '--max-turns', String(MAX_ACTIONS * 2),
     ],
-  });
+  }).finally(() => accounts.cleanup());
 
   const report = extractReport(r.text);
   const limited = r.rateLimits.some((x) => x.status === 'rejected');
@@ -180,6 +221,8 @@ async function runPersona(persona, deploy = null) {
     rateLimits: r.rateLimits,
     sessionLog: sessionDir ? `out/${sessionDir}/session.md` : null,
     deploy: deploy ? { shas: deploy.shas, summary: deploy.summary, focus: deploy.focus } : null,
+    release,
+    account: accounts.snapshot,
   };
   writeFileSync(path.join(runDir, 'meta.json'), JSON.stringify(meta, null, 2));
   if (report) writeFileSync(path.join(runDir, 'report.json'), JSON.stringify(report, null, 2));
@@ -288,6 +331,18 @@ async function runQueue(personas) {
       setStatus('idle');
       continue;
     }
+    // A release PR waits for its merge; it goes before deploys.
+    const releases = readReleases(queueDir);
+    if (releases.length) {
+      dropJobs(queueDir, releases.filter((r) => r.superseded));
+      const job = releases.find((r) => !r.superseded);
+      currentJobs = [job.file];
+      await runRelease(job, runnable, personas);
+      dropJobs(queueDir, [job]);
+      currentJobs = [];
+      setStatus('idle');
+      continue;
+    }
     const jobs = readQueue(queueDir);
     if (!jobs.length) {
       setStatus('idle');
@@ -335,6 +390,42 @@ ${plan.error.slice(0, 200)}`);
     setStatus('idle');
     if (!flag('no-notify')) await sendTelegram(summarize(runs, { pending: pendingCount(), pageUrl: PAGE_URL, decision, deploy: { head, summary: plan.summary }, triage: t }));
   }
+}
+
+/**
+ * Release mode: a PR dev -> master is open, and the test site runs the code
+ * that will reach production. Every persona walks it with no focus, the way
+ * people use the app, and the summary goes to Telegram and to the PR.
+ */
+async function runRelease(job, runnable, personas) {
+  const head = `релиз PR #${job.pr} (${job.sha.slice(0, 7)})`;
+  const gh = github();
+  const commentPr = async (text) => {
+    if (flag('no-notify') || !gh.configured) return;
+    const body = scrub(`QA-персонажи, ${head}\n\n${text}`, readSecretValues(SECRETS_FILE));
+    await gh.comment(job.pr, body).catch((e) => log(`release: PR comment failed, ${e.message}`));
+  };
+  log(`release: PR #${job.pr} ${job.sha}, ${runnable.map((p) => p.id).join(', ')}`);
+  setStatus('probing');
+  const decision = await waitForLimit();
+  if (decision.action === 'skip') {
+    if (!flag('no-notify')) await sendTelegram(`QA-агенты, ${head}: прогон пропущен, ${decision.reason}`);
+    await commentPr(`Прогон пропущен: ${decision.reason}.`);
+    return;
+  }
+  const release = { pr: job.pr, sha: job.sha };
+  const runs = [];
+  for (const persona of runnable) {
+    runs.push(await runPersona(persona, null, release));
+    prune(persona.id);
+    renderSite(DATA, personas);
+  }
+  const t = await triage(runs);
+  renderSite(DATA, personas);
+  const text = summarize(runs, { pending: pendingCount(), pageUrl: PAGE_URL, decision, deploy: { head }, triage: t });
+  if (!flag('no-notify')) await sendTelegram(text);
+  // The first line repeats the head the comment already starts with.
+  await commentPr(text.split('\n').slice(1).join('\n').trim());
 }
 
 main().catch((e) => {

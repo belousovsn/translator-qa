@@ -107,6 +107,8 @@ export function github({ token = process.env.QA_AGENTS_GITHUB_TOKEN, repo = proc
     repo,
     createIssue: (issue) => call('POST', '/issues', issue),
     getIssue: (n) => call('GET', `/issues/${n}`),
+    // A pull request takes comments through the issues endpoint.
+    comment: (n, body) => call('POST', `/issues/${n}/comments`, { body }),
     listIssues: (query) => paged(`/issues?${query}`),
     listLabels: () => paged('/labels'),
     graphql: async (query, variables) => {

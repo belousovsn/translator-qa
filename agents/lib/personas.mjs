@@ -32,6 +32,8 @@ export const ACCOUNTS = {
   veteran: ['VETERAN'],
   signin: ['SIGNIN'],
   pair: ['PAIR_A', 'PAIR_B'],
+  // A new account for every run, created through the admin API and deleted after it.
+  fresh: ['FRESH'],
 };
 
 export const SECRETS_FILE = process.env.QA_AGENTS_SECRETS ?? '/var/lib/qa-agents/secrets.env';
@@ -44,10 +46,14 @@ function secretNames() {
   }
 }
 
-/** A persona runs when it is a guest or every account it needs is in the secrets file. */
+/**
+ * A persona runs when it is a guest, when every account it needs is in the
+ * secrets file, or, for a fresh account, when the runner can reach the admin API.
+ */
 export function isRunnable(persona) {
   const keys = ACCOUNTS[persona.account];
   if (!keys) return false;
+  if (persona.account === 'fresh') return Boolean(process.env.QA_AGENTS_ADMIN_API_KEY);
   const names = secretNames();
   return keys.every((k) => names.has(`QA_${k}_EMAIL`) && names.has(`QA_${k}_PASSWORD`));
 }

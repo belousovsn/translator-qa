@@ -3,7 +3,7 @@
 // with the same basic auth as the page, so it trusts every request it gets.
 //
 //   GET  /agents/api/status   what the runner is doing and what waits in the queue
-//   POST /agents/api/run      {"personas": ["guest-ru-phone"]}  queue a manual run
+//   POST /agents/api/run      {"personas": ["novice-ru-phone"]}  queue a manual run
 //   POST /agents/api/decide   {"run": "runs/<persona>/<time>", "finding": "F2", "decision": "issue|skipped|accepted|not-bug"}
 //   POST /agents/api/undo     {"id": "K3"}
 //
