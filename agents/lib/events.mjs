@@ -47,6 +47,8 @@ export const EVENTS = {
   },
   locked: {
     label: 'заблокировал телефон или ушёл в другое приложение',
+    // Page.setWebLifecycleState is a Chromium DevTools command; webkit has no counterpart.
+    chromiumOnly: true,
     how: [
       'Вызови browser_run_code_unsafe с кодом:',
       '`async (page) => { const s = await page.context().newCDPSession(page); await s.send("Page.setWebLifecycleState", { state: "frozen" }); await new Promise((r) => setTimeout(r, 20000)); await s.send("Page.setWebLifecycleState", { state: "active" }); return "back"; }`',
@@ -81,10 +83,11 @@ const COUNT_WEIGHTS = [
 ];
 
 /**
- * Picks the events for one persona run.
+ * Picks the events for one persona run. On another engine the events that
+ * need Chromium's DevTools are left out of the draw.
  * @returns {{ seed: number, events: { kind: string, afterStep: number }[] }}
  */
-export function planEvents(seed) {
+export function planEvents(seed, { browser = 'chromium' } = {}) {
   const next = rng(seed);
   let roll = next();
   let count = 0;
@@ -95,7 +98,7 @@ export function planEvents(seed) {
     }
     roll -= w;
   }
-  const kinds = Object.keys(EVENTS);
+  const kinds = Object.keys(EVENTS).filter((k) => browser === 'chromium' || !EVENTS[k].chromiumOnly);
   const events = [];
   for (let i = 0; i < count; i += 1) {
     const kind = kinds[Math.floor(next() * kinds.length)];

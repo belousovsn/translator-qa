@@ -40,7 +40,7 @@ export function buildPrompt({ persona, baseUrl, rules, accepted, plan, maxAction
 
 # Твоя роль
 
-${persona.name}. Устройство: ${persona.device}. Язык браузера: ${persona.locale}. Тема: ${persona.colorScheme ?? 'light'}. ${persona.account === 'guest' ? 'Аккаунта нет, ты гость.' : ''}
+${persona.name}. Устройство: ${persona.device}${persona.browser === 'webkit' ? ' (движок Safari)' : ''}. Язык браузера: ${persona.locale}. Тема: ${persona.colorScheme ?? 'light'}. ${persona.account === 'guest' ? 'Аккаунта нет, ты гость.' : ''}
 
 ${persona.body}
 

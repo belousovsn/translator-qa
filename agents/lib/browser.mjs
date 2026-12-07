@@ -17,7 +17,7 @@ export function contextOptions(persona) {
     const [width, height] = persona.viewport.split('x').map(Number);
     options.viewport = { width, height };
   }
-  // The engine is set by the launcher; a device entry for Safari must not switch it.
+  // The engine comes from the persona's `browser`, not from the device entry.
   delete options.defaultBrowserType;
   return options;
 }
@@ -30,7 +30,8 @@ export function contextOptions(persona) {
 export function writeMcpConfig(runDir, persona, { secretsFile = null } = {}) {
   const pwConfig = {
     browser: {
-      browserName: 'chromium',
+      // chromium unless the persona names another engine: an iPhone persona runs on webkit.
+      browserName: persona.browser ?? 'chromium',
       isolated: true,
       launchOptions: { headless: true },
       contextOptions: contextOptions(persona),

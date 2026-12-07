@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { writeMcpConfig } from './lib/browser.mjs';
 import { decide, MODELS, probeLimit, runClaude } from './lib/claude.mjs';
 import { planEvents } from './lib/events.mjs';
+import { pickGoals } from './lib/goals.mjs';
 import { sendTelegram, summarize } from './lib/notify.mjs';
 import { ACCOUNTS, isRunnable, loadPersonas, SECRETS_FILE } from './lib/personas.mjs';
 import { createFreshAccount, deleteFreshAccount, describeSnapshot, readSecrets, snapshotAccounts, sweepFreshAccounts } from './lib/accounts.mjs';
@@ -143,18 +144,21 @@ async function prepareAccounts(persona) {
   return { secretsFile: SECRETS_FILE, snapshot, cleanup: async () => {} };
 }
 
-async function runPersona(persona, deploy = null, release = null) {
+async function runPersona(base, deploy = null, release = null) {
   const startedAt = new Date().toISOString();
   const runDir = path.join(DATA, 'runs', persona.id, startedAt.replace(/[:.]/g, '-'));
   mkdirSync(runDir, { recursive: true });
   const seed = Number(flagValue('seed') ?? (Date.now() & 0x7fffffff));
-  const plan = planEvents(seed);
+  // The persona of this run: its goals drawn from the pool by the seed.
+  const { body, goals } = pickGoals(base, seed);
+  const persona = { ...base, body };
+  const plan = planEvents(seed, { browser: persona.browser ?? 'chromium' });
   let accounts;
   try {
     accounts = await prepareAccounts(persona);
   } catch (e) {
     log(`${persona.id}: accounts failed, ${e.message}`);
-    const meta = { persona: persona.id, startedAt, durationMs: 0, model: MODELS.persona, plan, status: 'error', error: `аккаунт не подготовлен: ${e.message}`, deploy: null, release };
+    const meta = { persona: persona.id, startedAt, durationMs: 0, model: MODELS.persona, plan, goals, browser: persona.browser ?? 'chromium', status: 'error', error: `аккаунт не подготовлен: ${e.message}`, deploy: null, release };
     writeFileSync(path.join(runDir, 'meta.json'), JSON.stringify(meta, null, 2));
     return { persona, meta, report: null, verify: null, rel: path.relative(DATA, runDir).split(path.sep).join('/') };
   }
@@ -173,7 +177,7 @@ async function runPersona(persona, deploy = null, release = null) {
   writeFileSync(path.join(runDir, 'prompt.md'), prompt);
   writeMockFiles(runDir, BASE_URL);
   const mcpConfig = writeMcpConfig(runDir, persona, { secretsFile: accounts.secretsFile });
-  log(`${persona.id}: start, seed ${seed}, events ${plan.events.map((e) => e.kind).join(', ') || 'none'}, games ${plan.games.mode} ${plan.games.exits.join('/')}`);
+  log(`${persona.id}: start, seed ${seed}, ${persona.browser ?? 'chromium'}, goals ${goals.length}, events ${plan.events.map((e) => e.kind).join(', ') || 'none'}, games ${plan.games.mode} ${plan.games.exits.join('/')}`);
   setStatus('running', { persona: persona.id, name: persona.name, mode: release ? 'release' : deploy ? 'deploy' : 'manual' });
 
   const r = await runClaude({
@@ -215,6 +219,8 @@ async function runPersona(persona, deploy = null, release = null) {
     durationMs: Date.now() - Date.parse(startedAt),
     model: MODELS.persona,
     plan,
+    goals,
+    browser: persona.browser ?? 'chromium',
     numTurns: r.numTurns,
     status,
     error: report ? null : (r.text || r.stderr).slice(0, 400),
