@@ -146,7 +146,7 @@ async function prepareAccounts(persona) {
 
 async function runPersona(base, deploy = null, release = null) {
   const startedAt = new Date().toISOString();
-  const runDir = path.join(DATA, 'runs', persona.id, startedAt.replace(/[:.]/g, '-'));
+  const runDir = path.join(DATA, 'runs', base.id, startedAt.replace(/[:.]/g, '-'));
   mkdirSync(runDir, { recursive: true });
   const seed = Number(flagValue('seed') ?? (Date.now() & 0x7fffffff));
   // The persona of this run: its goals drawn from the pool by the seed.
