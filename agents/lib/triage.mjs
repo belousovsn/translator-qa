@@ -386,7 +386,12 @@ export function describeTriage(t) {
   if (!t.applied?.length && !t.left?.length) return [];
   const lines = ['', 'Разбор по доске:'];
   for (const a of t.applied.filter((x) => x.action === 'create')) lines.push(`• новая #${a.issue.number}: ${a.title}\n  ${a.issue.url}`);
-  for (const a of t.applied.filter((x) => x.action === 'duplicate')) lines.push(`• уже есть #${a.issue.number}${a.stillVisible ? ', в On test, но на стенде всё ещё видно' : ''}: ${a.title ?? ''}`.trimEnd());
+  const dups = t.applied.filter((x) => x.action === 'duplicate');
+  // A fix in "On test" that did not work gets its own line; plain repeats share one.
+  for (const a of dups.filter((x) => x.stillVisible)) lines.push(`• #${a.issue.number} в On test, но на стенде всё ещё видно: ${a.title ?? ''}${a.issue.url ? `\n  ${a.issue.url}` : ''}`);
+  const repeats = new Map();
+  for (const a of dups.filter((x) => !x.stillVisible)) repeats.set(a.issue.number, (repeats.get(a.issue.number) ?? 0) + (a.findings?.length || 1));
+  if (repeats.size) lines.push(`• снова видели: ${[...repeats].map(([n, c]) => (c > 1 ? `#${n} ×${c}` : `#${n}`)).join(', ')}`);
   const skipped = t.applied.filter((x) => x.action === 'skip');
   if (skipped.length) lines.push(`• не заводить: ${skipped.length} (причины на странице)`);
   const errors = t.applied.filter((x) => x.action === 'error');

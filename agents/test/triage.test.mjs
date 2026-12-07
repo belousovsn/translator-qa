@@ -83,7 +83,7 @@ assert.deepEqual(collectFindings(runs, after), [], 'nothing is triaged twice');
 
 const lines = describeTriage(out).join('\n');
 assert.match(lines, /новая #901: Английские тексты в русском интерфейсе\n  https:\/\/github\.com\/o\/r\/issues\/901/);
-assert.match(lines, /уже есть #812, в On test, но на стенде всё ещё видно: Квиз висит на заставке/);
+assert.match(lines, /#812 в On test, но на стенде всё ещё видно: Квиз висит на заставке/);
 
 // Skips are recorded but stay out of what the personas are told.
 const dir2 = mkdtempSync(path.join(tmpdir(), 'qa-t2-'));
