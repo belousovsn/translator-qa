@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { addItem, decisionFor, describeKnowledge, issueFromFinding, loadKnowledge, refreshIssues, removeItem, saveKnowledge } from '../lib/knowledge.mjs';
+import { addItem, decisionFor, github, describeKnowledge, issueFromFinding, loadKnowledge, refreshIssues, removeItem, saveKnowledge } from '../lib/knowledge.mjs';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'qa-k-'));
 const k = loadKnowledge(dir);
@@ -43,4 +43,17 @@ assert.equal(issue.title, 'QA-агент: Игры → WordBase Quiz: заста
 assert.deepEqual(issue.labels, ['bug', 'game']);
 assert.match(issue.body, /https:\/\/qa\.memdecks\.com\/agents\/#guest-ru-phone-2026-11-03T22-19-37-150Z-F1/);
 assert.deepEqual(issueFromFinding({ finding: footer, persona: { name: 'x' }, runRel: 'runs/p/1' }).labels, ['bug', 'UI']);
+// The board answers with data plus FORBIDDEN on cards from repositories the
+// token cannot read; that must not throw the whole board away.
+const realFetch = globalThis.fetch;
+const answer = (body) => (globalThis.fetch = async () => new Response(JSON.stringify(body), { status: 200 }));
+const gh = github({ token: 't', repo: 'o/r' });
+answer({ data: { user: { n: 1 } }, errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by personal access token', path: ['user', 'items', 'nodes', 5, 'content'] }] });
+assert.deepEqual(await gh.graphql('q'), { user: { n: 1 } });
+answer({ data: null, errors: [{ type: 'FORBIDDEN', message: 'nope' }] });
+await assert.rejects(gh.graphql('q'), /GitHub GraphQL: nope/);
+answer({ data: { user: null }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve' }] });
+await assert.rejects(gh.graphql('q'), /Could not resolve/);
+globalThis.fetch = realFetch;
+
 console.log('knowledge ok');
