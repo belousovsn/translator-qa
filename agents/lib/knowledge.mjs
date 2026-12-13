@@ -113,7 +113,11 @@ export function github({ token = process.env.QA_AGENTS_GITHUB_TOKEN, repo = proc
     listLabels: () => paged('/labels'),
     graphql: async (query, variables) => {
       const out = await send('POST', 'https://api.github.com/graphql', { query, variables });
-      if (out.errors?.length) throw new Error(`GitHub GraphQL: ${out.errors[0].message}`);
+      // The board holds cards from other repositories the token cannot read. GitHub
+      // answers with the data and a FORBIDDEN error on those nodes alone; the rest
+      // of the board is still good, so only other errors, or no data, fail the call.
+      const fatal = (out.errors ?? []).filter((e) => e.type !== 'FORBIDDEN');
+      if (fatal.length || !out.data) throw new Error(`GitHub GraphQL: ${(fatal[0] ?? out.errors?.[0])?.message ?? 'no data'}`);
       return out.data;
     },
   };
