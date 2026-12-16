@@ -30,7 +30,7 @@ import { createFreshAccount, deleteFreshAccount, describeSnapshot, readSecrets, 
 import { buildPrompt, extractReport } from './lib/prompt.mjs';
 import { listRuns, pendingFindings, prunableRuns, renderSite } from './lib/site.mjs';
 import { verifyRun } from './lib/verify.mjs';
-import { writeMockFiles } from './lib/game-mock.mjs';
+import { writeGameFiles } from './lib/games.mjs';
 import { describeKnowledge, github, loadKnowledge, refreshIssues } from './lib/knowledge.mjs';
 import { readSecretValues, scrub, triageBatch } from './lib/triage.mjs';
 import { combineJobs, describeFocus, dropJobs, planDeploy, readManual, readQueue, readReleases } from './lib/planner.mjs';
@@ -176,9 +176,9 @@ async function runPersona(base, deploy = null, release = null) {
     accountState,
   });
   writeFileSync(path.join(runDir, 'prompt.md'), prompt);
-  writeMockFiles(runDir, BASE_URL);
+  writeGameFiles(runDir);
   const mcpConfig = writeMcpConfig(runDir, persona, { secretsFile: accounts.secretsFile });
-  log(`${persona.id}: start, seed ${seed}, ${persona.browser ?? 'chromium'}, goals ${goals.length}, events ${plan.events.map((e) => e.kind).join(', ') || 'none'}, games ${plan.games.mode} ${plan.games.exits.join('/')}`);
+  log(`${persona.id}: start, seed ${seed}, ${persona.browser ?? 'chromium'}, goals ${goals.length}, events ${plan.events.map((e) => e.kind).join(', ') || 'none'}, games ${plan.games.exits.join('/')}`);
   setStatus('running', { persona: persona.id, name: persona.name, mode: release ? 'release' : deploy ? 'deploy' : 'manual' });
 
   const r = await runClaude({
