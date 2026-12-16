@@ -1,5 +1,5 @@
 import { describePlan } from './events.mjs';
-import { describeGames } from './game-mock.mjs';
+import { describeGames } from './games.mjs';
 import { ACCOUNTS } from './personas.mjs';
 
 /** How the persona signs in without ever seeing a password. */

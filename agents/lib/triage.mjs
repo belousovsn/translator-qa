@@ -125,7 +125,8 @@ export function collectFindings(runs, k) {
 const describeEvents = (meta) => {
   const plan = meta?.plan ?? {};
   const events = (plan.events ?? []).map((e) => e.kind).join(', ') || 'нет';
-  return `события среды: ${events}; игры: ${plan.games?.mode === 'mock' ? 'мок' : 'настоящие'}`;
+  // Runs before the mock was dropped still say so: their findings about games may be the mock's.
+  return `события среды: ${events}${plan.games?.mode === 'mock' ? '; игры: мок' : ''}`;
 };
 
 /** What has been decided before, so the agent stays consistent with it. */

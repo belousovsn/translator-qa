@@ -110,19 +110,19 @@ export function planEvents(seed, { browser = 'chromium' } = {}) {
 }
 
 /**
- * How this run treats games: a mock stand-in or the real ones, and which ways
- * out of a game to try. Drawn from its own stream so the events above stay
- * the same for a seed they already had.
+ * Which ways out of a game this run tries. Games are always the real ones.
+ * Drawn from its own stream so the events above stay the same for a seed
+ * they already had; the first draw is the one that used to pick the mock.
  */
 export function planGames(seed) {
   const next = rng(seed ^ 0x9e3779b9);
-  const mode = next() < 0.6 ? 'mock' : 'real';
+  next();
   const exits = ['complete', 'early', 'reload'];
   for (let i = exits.length - 1; i > 0; i -= 1) {
     const j = Math.floor(next() * (i + 1));
     [exits[i], exits[j]] = [exits[j], exits[i]];
   }
-  return { mode, exits: exits.slice(0, mode === 'mock' ? 3 : 2) };
+  return { exits: exits.slice(0, 2) };
 }
 
 export function describePlan(plan) {
