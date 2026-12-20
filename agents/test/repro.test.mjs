@@ -35,6 +35,9 @@ assert.match(validateScenario(withDelete(...scenario.steps, del), baseUrl, own).
 assert.match(validateScenario(withDelete(del), baseUrl, own).join(), /первый шаг/);
 assert.match(validateScenario(withDelete(del, del, del, del, ...scenario.steps), baseUrl, own).join(), /не больше 3/);
 assert.match(validateScenario(withDelete({ ...del, translation: ' ' }, ...scenario.steps), baseUrl, own).join(), /не хватает полей/);
+const signed = [{ do: 'signIn', account: 'QA_VETERAN' }, ...scenario.steps];
+assert.deepEqual(validateScenario({ steps: signed, check: { expect: 'x', newCards: { word: 'տուն' } } }, baseUrl, own), []);
+assert.match(validateScenario({ steps: scenario.steps, check: { expect: 'x', newCards: {} } }, baseUrl, own).join(), /нужно изучаемое слово.*нужен аккаунт/);
 assert.equal(runStart('runs/hy-veteran/2026-12-19T20-57-27-843Z'), '2026-12-19T20:57:27.843Z');
 assert.equal(runStart('runs/x'), null);
 

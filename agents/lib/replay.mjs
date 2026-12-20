@@ -79,7 +79,7 @@ const STEPS = {
   newTab: () => true,
   closeTab: () => true,
 };
-export const CHECKS = ['visible', 'hidden', 'neverSeen', 'inViewport', 'count', 'text', 'eval', 'url', 'noErrors', 'responds'];
+export const CHECKS = ['visible', 'hidden', 'neverSeen', 'inViewport', 'count', 'text', 'eval', 'url', 'noErrors', 'responds', 'newCards'];
 
 const hostAllowed = (url, baseUrl) => {
   try {
@@ -128,6 +128,8 @@ export function validateScenario(s, baseUrl, accounts = []) {
     const k = kinds[0];
     if (['visible', 'hidden', 'neverSeen', 'inViewport'].includes(k) && !isTarget(s.check[k])) bad.push(`check.${k}: нужен элемент`);
     if (['count', 'text'].includes(k) && !isTarget(s.check[k].on)) bad.push(`check.${k}: нужен элемент в "on"`);
+    if (k === 'newCards' && !(typeof s.check.newCards.word === 'string' && s.check.newCards.word.trim())) bad.push('check.newCards: нужно изучаемое слово в "word"');
+    if (k === 'newCards' && !s.steps.some((x) => x?.account)) bad.push('check.newCards: нужен аккаунт, то есть шаг signIn');
     if (k === 'eval' && typeof s.check.eval !== 'string') bad.push('check.eval: нужна строка с выражением');
     else if (k === 'eval' && badExpression(s.check.eval)) bad.push(`check.eval: ${badExpression(s.check.eval)}`);
   }
@@ -199,7 +201,7 @@ async function readCards(state, scenario, opts) {
   try {
     const lists = [];
     for (const n of names) lists.push(...(await (await cardsOf(state, n, opts)).list()));
-    return new Map(lists.map((c) => [c.id, cardName(c)]));
+    return new Map(lists.map((c) => [c.id, { word: c.target_word, name: cardName(c) }]));
   } catch {
     return null;
   }
@@ -284,8 +286,10 @@ async function runStep(state, s, { baseUrl, secrets, since }) {
   }
 }
 
+const addedCards = (before, after) => [...after].filter(([id]) => !before.has(id)).map(([, c]) => c);
+
 /** One look at the check: does it hold, and what was there instead. */
-async function look(state, c, { baseUrl }) {
+async function look(state, c, { baseUrl, readNow }) {
   const { page } = state;
   if (c.visible) {
     const n = await locate(page, c.visible).filter({ visible: true }).count();
@@ -340,6 +344,13 @@ async function look(state, c, { baseUrl }) {
   if (c.responds) {
     const alive = await Promise.race([page.evaluate('1').then(() => true), new Promise((r) => setTimeout(() => r(false), 10_000))]);
     return { ok: alive, actual: alive ? 'страница отвечает' : 'страница не ответила за 10 с' };
+  }
+  if (c.newCards) {
+    // Asked from the account: a list on the screen may be filtered, cut or still loading.
+    const now = state.before && (await readNow());
+    if (!now) throw new Error('карточки аккаунта не прочитаны');
+    const hits = addedCards(state.before, now).filter((x) => x.word === c.newCards.word);
+    return { ok: hits.length <= (c.newCards.max ?? 0), actual: hits.length ? `появились карточки: ${hits.map((x) => `«${x.name}»`).join(', ')}` : 'новых карточек нет' };
   }
   throw new Error('проверка не задана');
 }
@@ -417,10 +428,10 @@ export async function playScenario({ scenario, persona, baseUrl, secrets = EMPTY
     state.page = await state.context.newPage();
     await state.watch(state.page);
     if (scenario.check.neverSeen) watchFor(state, scenario.check.neverSeen, outDir);
-    let before;
+    const opts = { secrets, since };
     for (const [i, s] of scenario.steps.entries()) {
       state.step = i + 1;
-      if (before === undefined && s.do !== 'deleteCard') before = await readCards(state, scenario, { secrets, since });
+      if (state.before === undefined && s.do !== 'deleteCard') state.before = await readCards(state, scenario, opts);
       try {
         const res = await runStep(state, s, { baseUrl, secrets, since });
         if (s.do === 'goto' && res && res.status() >= 500) throw Object.assign(new Error(`стенд ответил ${res.status()}`), { down: true });
@@ -432,11 +443,12 @@ export async function playScenario({ scenario, persona, baseUrl, secrets = EMPTY
         return;
       }
     }
-    const c = await runCheck(state, scenario.check, { baseUrl });
+    const c = await runCheck(state, scenario.check, { baseUrl, readNow: () => readCards(state, scenario, opts) });
     Object.assign(result, { outcome: c.ok ? 'passed' : 'failed', actual: c.actual });
+    const after = state.before && (await readCards(state, scenario, opts));
+    if (after) result.cards = { before: state.before.size, after: after.size, added: addedCards(state.before, after).map((x) => x.name), deleted: state.deleted };
+    if (c.threw && scenario.check.newCards) Object.assign(result, { outcome: 'blocked', error: c.actual });
     // An expression that threw never looked at the app.
-    const after = before && (await readCards(state, scenario, { secrets, since }));
-    if (after) result.cards = { before: before.size, after: after.size, added: [...after].filter(([id]) => !before.has(id)).map(([, name]) => name), deleted: state.deleted };
     if (!c.ok && c.threw && scenario.check.eval) Object.assign(result, { outcome: 'broken', error: `проверка не выполнилась: ${c.actual}` });
   };
   let timer;

@@ -119,6 +119,13 @@ try {
     assert.match(r.error, /удалять её нельзя/);
     assert.equal(cards.length, 3);
   }
+  // The account itself says whether a card was added, and only for the word asked about.
+  const added = (word, extra = {}) =>
+    playScenario({ scenario: { steps: [del('տուն', 'дом'), { do: 'signIn', account }, { do: 'goto', url: '/' }, click('Сохранить')], check: { expect: 'карточек не больше', settle: 300, timeout: 600, newCards: { word, ...extra } } }, persona, baseUrl, secrets, outDir, since });
+  r = await added('տուն');
+  assert.deepEqual([r.outcome, r.actual], ['failed', 'появились карточки: «տուն → дом»']);
+  assert.equal((await added('տուն', { max: 1 })).outcome, 'passed');
+  assert.equal((await added('հարևան')).outcome, 'passed');
   // A card that is not there is no obstacle, an account that cannot be reached is not a bug.
   cards = [...old];
   assert.equal((await save([del('տուն', 'дом')])).outcome, 'failed');
