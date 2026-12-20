@@ -158,4 +158,8 @@ const prompt = buildWriterPrompt({ issue: 1, finding: { observed: 'x' }, persona
 assert.match(prompt, /"accept": true/);
 assert.deepEqual(extractScenario('a\n<<<SCENARIO\n{"accept":true}\nSCENARIO>>>'), { accept: true });
 assert.equal(extractScenario('нет'), null);
+assert.deepEqual(extractScenario('Я принял повтор.\n\n{"accept": true, "why": "видно"}\n'), { accept: true, why: 'видно' });
+assert.deepEqual(extractScenario('Так:\n```json\n{\n  "steps": [\n    {"do": "back"}\n  ]\n}\n```'), { steps: [{ do: 'back' }] });
+assert.equal(extractScenario('Было {"accept": true} в прошлый раз, теперь не знаю'), null);
+assert.equal(extractScenario('{"actual": 3}'), null);
 console.log('repro ok');

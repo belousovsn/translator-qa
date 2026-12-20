@@ -193,15 +193,28 @@ ${START}
 ${END}`;
 }
 
+const ANSWERS = ['steps', 'accept', 'notReproduced', 'accountChanged', 'scriptable'];
+
+/**
+ * The JSON between the marker lines. The model sometimes forgets the markers
+ * around a short answer (#949), so an answer object that ends the reply counts too.
+ */
 export function extractScenario(text) {
+  const parse = (s) => {
+    try {
+      return JSON.parse(s.trim().replace(/^```(?:json)?\s*|\s*```$/g, ''));
+    } catch {
+      return null;
+    }
+  };
   const start = text.lastIndexOf(START);
   const end = text.lastIndexOf(END);
-  if (start < 0 || end < start) return null;
-  try {
-    return JSON.parse(text.slice(start + START.length, end).trim().replace(/^```(?:json)?\s*|\s*```$/g, ''));
-  } catch {
-    return null;
+  if (start >= 0 && end > start) return parse(text.slice(start + START.length, end));
+  for (const m of text.matchAll(/^[ \t]*\{/gm)) {
+    const v = parse(text.slice(m.index));
+    if (v && ANSWERS.some((k) => k in v)) return v;
   }
+  return null;
 }
 
 /** One slow answer of the site is not a changed screen: a step that did not work gets a second try. */
