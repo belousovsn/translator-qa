@@ -8,7 +8,9 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { describeSnapshot } from './accounts.mjs';
 import { MODELS, runClaude } from './claude.mjs';
+import { buildLabel } from './evidence.mjs';
 import { addItem, decisionFor, loadKnowledge, saveKnowledge } from './knowledge.mjs';
 import { anchor } from './site.mjs';
 import { isShown, mergeFindings } from './verify.mjs';
@@ -237,6 +239,23 @@ export function readSecretValues(file) {
 
 const findingLink = (pageUrl, run, id) => (pageUrl ? `${pageUrl.replace(/\/?$/, '/')}#${anchor(run, id)}` : null);
 
+/** What is needed to see the problem again: build, device, account, the way there, errors next to it. */
+export function issueFacts({ meta, report, persona, finding }) {
+  const account = !meta?.account ? (persona?.account === 'guest' ? ['гость, чистый браузер'] : []) : meta.account.FRESH ? ['новый пустой аккаунт'] : describeSnapshot(meta.account);
+  const steps = (report?.steps ?? []).filter((s) => finding.step == null || s.n <= finding.step).slice(-8);
+  const run = [
+    meta?.build ? `сборка ${buildLabel(meta.build)}` : null,
+    meta?.browser ?? null,
+    meta?.plan?.events?.length ? `события: ${meta.plan.events.map((e) => e.kind).join(', ')}` : null,
+  ].filter(Boolean);
+  return [
+    run.length ? `**Прогон:** ${run.join(', ')}` : null,
+    account.length ? `**Аккаунт на старте:** ${account.join(' | ')}` : null,
+    finding.errors?.length ? `**Ошибки рядом:** ${finding.errors.map((e) => `\`${oneLine(e, 200).replace(/`/g, "'")}\``).join(', ')}` : null,
+    ...(steps.length ? ['', 'Как пришёл:', ...steps.map((s) => `${s.n}. ${oneLine(s.action, 160)} → ${oneLine(s.result, 160)}`)] : []),
+  ].filter((l) => l !== null);
+}
+
 /** Issue body: what is wrong, what should be, where, and every sighting. */
 export function issueBody({ decision, items, pageUrl }) {
   const first = items[0].finding;
@@ -250,6 +269,7 @@ export function issueBody({ decision, items, pageUrl }) {
     `**Что не так:** ${decision.problem ?? first.observed}`,
     decision.expected || first.expected ? `**Что должно быть:** ${decision.expected ?? first.expected}` : null,
     `**Где:** ${place(w) || 'не указано'}${w.url ? `, ${w.url}` : ''}`,
+    ...issueFacts({ meta: items[0].run.meta, report: items[0].run.report, persona: items[0].run.persona, finding: first }),
     '',
     'Видели QA-персонажи на тестовом стенде:',
     ...sightings,
@@ -325,6 +345,8 @@ export async function applyTriage({ answer, items, board, gh, dataDir, pageUrl, 
     applied.push({
       action,
       findings: group.map((i) => i.key),
+      // The run the replay is written from.
+      ...(action === 'create' ? { source: { rel: group[0].run.rel, finding: group[0].finding.id } } : {}),
       title: action === 'create' ? oneLine(d.title, 100) : issue ? known.get(issue.number)?.title ?? null : null,
       issue,
       stillVisible: action === 'duplicate' && Boolean(d.stillVisible),

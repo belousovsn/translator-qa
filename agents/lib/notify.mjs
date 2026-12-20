@@ -34,6 +34,7 @@ export function splitMessage(text, limit = 4000) {
 }
 
 import { anchor } from './site.mjs';
+import { describeChecks, describeRepros } from './repro.mjs';
 import { describeTriage } from './triage.mjs';
 import { isShown, mergeFindings } from './verify.mjs';
 
@@ -58,7 +59,7 @@ export function knownFindings(triage) {
   return keys;
 }
 
-export function summarize(runs, { pageUrl, decision, deploy, triage, pending }) {
+export function summarize(runs, { pageUrl, decision, deploy, triage, pending, repros, checks }) {
   const page = pageUrl?.replace(/\/?$/, '/');
   const known = knownFindings(triage);
   const lines = [`QA-агенты: ${runs.length} ${runs.length === 1 ? 'персонаж' : 'персонажа'}`];
@@ -87,6 +88,8 @@ export function summarize(runs, { pageUrl, decision, deploy, triage, pending }) 
     if (shown.length > 6) lines.push(`…и ещё ${shown.length - 6}`);
   }
   lines.push(...describeTriage(triage));
+  lines.push(...describeRepros(repros));
+  lines.push(...describeChecks(checks, { release: true }));
   if (pending) lines.push('', `Ждут твоего решения: ${pending}${page ? `\n  ${page}#pending` : ''}`);
   else if (page) lines.push('', page);
   return lines.join('\n');

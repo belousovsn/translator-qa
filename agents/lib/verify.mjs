@@ -79,6 +79,7 @@ export function buildVerifyPrompt({ report, rules, accepted, persona }) {
 
 - report.json — отчёт агента.
 - timeline.md — пронумерованный журнал его действий и ответов браузера: адрес страницы, имя снимка экрана (png), имя снимка страницы (yml, дерево доступности с текстами).
+- errors.md — ошибки консоли и неудачные запросы за весь прогон, с временем. Имена снимков page-<время> помогают понять, какие из них случились рядом с находкой.
 - Снимки экрана: finding-*.png в корне и out/page-*.png. Снимки страницы: out/page-*.yml.
 
 Открывай картинки инструментом Read, он их показывает. Тексты на экране сверяй по yml.
@@ -100,6 +101,7 @@ ${accepted}
    - "known" — это уже известно (см. пункт 4).
 3. Заполни "where": экран словами пользователя (вкладка, экран, окно, игра), адрес страницы из журнала, элемент на экране.
 4. Совпадает с записью из «Что уже известно» (норма или открытая задача) — "known" и поле "known" с её id, например "K3". Похоже на прошлую ошибку агентов — "rejected" с причиной «как K…». Проблема из раздела «Исправлено, проверь заново» снова видна — "confirmed" или "reworded", и "observed" начинается с «Вернулось K…:».
+5. Если в errors.md есть ошибки, которые случились вместе с находкой и похожи на её причину, перепиши их строки в "errors". Нет таких — не пиши поле.
 
 Отдельно: если на просмотренных снимках видишь явное нарушение правил, которого агент не записал и которого нет в «Что уже известно», добавь его в "missed". Только то, что видно на снимке, без догадок. Не больше пяти.
 
@@ -112,7 +114,7 @@ severity: "high" если пользователь не может продол�
 ${VERIFY_START}
 {
   "findings": [
-    { "id": "F1", "verdict": "reworded", "reason": "на finding-F1.png варианты ответа есть; до нажатия заставка держалась 14 с", "severity": "medium", "observed": "заставка квиза с перевёрнутым словом держится больше 5 секунд без подсказки", "where": { "screen": "Игры → WordBase Quiz, заставка", "url": "https://…", "element": "весь экран игры" }, "screenshot": "out/page-….png" }
+    { "id": "F1", "verdict": "reworded", "reason": "на finding-F1.png варианты ответа есть; до нажатия заставка держалась 14 с", "severity": "medium", "observed": "заставка квиза с перевёрнутым словом держится больше 5 секунд без подсказки", "where": { "screen": "Игры → WordBase Quiz, заставка", "url": "https://…", "element": "весь экран игры" }, "errors": ["500 GET https://…/api/cards"], "screenshot": "out/page-….png" }
   ],
   "missed": [
     { "severity": "low", "rule": "R1", "observed": "…", "where": { "screen": "…", "url": "…", "element": "…" }, "screenshot": "out/page-….png" }
@@ -175,6 +177,7 @@ export function mergeFindings(report, verify) {
       verdict: v.verdict,
       reason: v.reason,
       known: v.known,
+      errors: Array.isArray(v.errors) && v.errors.length ? v.errors.slice(0, 5) : undefined,
       severity: v.severity ?? f.severity,
       observed: v.verdict === 'reworded' && v.observed ? v.observed : f.observed,
       originalObserved: v.verdict === 'reworded' ? f.observed : undefined,

@@ -27,7 +27,7 @@ export function contextOptions(persona) {
  * Screenshots with an explicit name land in the run folder, the rest in out/.
  * The secrets file stays outside the run folder, which the page serves.
  */
-export function writeMcpConfig(runDir, persona, { secretsFile = null } = {}) {
+export function writeMcpConfig(runDir, persona, { secretsFile = null, initScript = null } = {}) {
   const pwConfig = {
     browser: {
       // chromium unless the persona names another engine: an iPhone persona runs on webkit.
@@ -35,6 +35,8 @@ export function writeMcpConfig(runDir, persona, { secretsFile = null } = {}) {
       isolated: true,
       launchOptions: { headless: true },
       contextOptions: contextOptions(persona),
+      // Planted errors of a self-check run; a normal run has none.
+      ...(initScript ? { initScript: [initScript] } : {}),
     },
     outputDir: path.join(runDir, 'out'),
     saveSession: true,

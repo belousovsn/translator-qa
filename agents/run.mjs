@@ -11,6 +11,10 @@
 //   node agents/run.mjs --retriage hy-veteran       triage the latest runs by the board
 //   options: --no-triage   verify, but file nothing
 //   node agents/run.mjs --from-queue    deploys and release PRs queued by enqueue.sh
+//   node agents/run.mjs --repro 949 951      write the replay of these issues (their runs must still be here)
+//   node agents/run.mjs --replay 949         play the replay of these issues now; option --quiet: no comment on the issue
+//   node agents/run.mjs --selfcheck [persona]  walk with planted errors and count the found ones
+//   node agents/run.mjs --missed             why people's bugs were not found by the personas
 //
 // Env: TEST_BASE_URL, QA_AGENTS_HOME (data folder), QA_AGENTS_PAGE_URL,
 // CLAUDE_BIN, CLAUDE_CODE_OAUTH_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID.
@@ -23,17 +27,23 @@ import { fileURLToPath } from 'node:url';
 import { writeMcpConfig } from './lib/browser.mjs';
 import { decide, MODELS, probeLimit, runClaude } from './lib/claude.mjs';
 import { planEvents } from './lib/events.mjs';
-import { pickGoals } from './lib/goals.mjs';
+import { goalPool, pickGoals } from './lib/goals.mjs';
+import { backfill, historyEntry, lastGoals, readHistory, recordRun } from './lib/coverage.mjs';
+import { pageNames, readBuild, readTrace, visitedUrls, writeErrors } from './lib/evidence.mjs';
+import { describeMissed, reviewMissed } from './lib/missed.mjs';
+import { playScenario } from './lib/replay.mjs';
+import { buildRepro, checkFixes, describeChecks, loadScenario, publishRepro } from './lib/repro.mjs';
+import { describeSelfcheck, gradeSelfcheck, pickPlants, plantScript, SELF_GOALS } from './lib/selfcheck.mjs';
 import { sendTelegram, summarize } from './lib/notify.mjs';
 import { ACCOUNTS, isRunnable, loadPersonas, SECRETS_FILE } from './lib/personas.mjs';
 import { createFreshAccount, deleteFreshAccount, describeSnapshot, readSecrets, snapshotAccounts, sweepFreshAccounts } from './lib/accounts.mjs';
 import { buildPrompt, extractReport } from './lib/prompt.mjs';
 import { listRuns, pendingFindings, prunableRuns, renderSite } from './lib/site.mjs';
-import { verifyRun } from './lib/verify.mjs';
+import { mergeFindings, verifyRun } from './lib/verify.mjs';
 import { writeGameFiles } from './lib/games.mjs';
 import { describeKnowledge, github, loadKnowledge, refreshIssues } from './lib/knowledge.mjs';
 import { readSecretValues, scrub, triageBatch } from './lib/triage.mjs';
-import { combineJobs, describeFocus, dropJobs, planDeploy, readManual, readQueue, readReleases } from './lib/planner.mjs';
+import { combineJobs, describeFocus, dropJobs, enqueueTask, planDeploy, readManual, readQueue, readReleases, readTasks } from './lib/planner.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -82,6 +92,92 @@ async function triage(runs) {
   }
 }
 
+const QUEUE = process.env.QA_AGENTS_QUEUE ?? path.join(DATA, '..', 'queue');
+const secretValues = () => readSecretValues(SECRETS_FILE);
+
+/** May a small job ask a model now? Softer than the limit for a whole run: a few calls fit in what is left. */
+async function mayAsk() {
+  if (flag('no-probe')) return true;
+  return decide(await probeLimit(), { threshold: 0.85 }).action === 'run';
+}
+
+/** Plays one scenario as the persona, with a new account each time when the persona has one. */
+async function play(scenario, outDir, persona) {
+  let accounts;
+  try {
+    accounts = await prepareAccounts(persona, { snapshot: false });
+  } catch (e) {
+    return { outcome: 'blocked', error: `аккаунт не подготовлен: ${e.message}` };
+  }
+  try {
+    return await playScenario({ scenario, persona, baseUrl: BASE_URL, secrets: accounts.secretsFile ? readSecrets(accounts.secretsFile) : {}, outDir });
+  } catch (e) {
+    return { outcome: 'blocked', error: `браузер не запустился: ${e.message.slice(0, 300)}` };
+  } finally {
+    await accounts.cleanup();
+  }
+}
+
+/** Writes and proves the replay of one filed issue, then adds it to the issue. Never fails the batch. */
+async function makeRepro({ issue, title, rel, finding: findingId }, personas) {
+  try {
+    const dir = path.join(DATA, rel);
+    const read = (f) => (existsSync(path.join(dir, f)) ? JSON.parse(readFileSync(path.join(dir, f), 'utf8')) : null);
+    const report = read('report.json');
+    const meta = read('meta.json');
+    const persona = personas.find((p) => p.id === meta?.persona);
+    const finding = report && mergeFindings(report, read('verify.json')).find((f) => f.id === findingId);
+    if (!finding || !persona) {
+      log(`repro #${issue}: the run is gone or its persona is`);
+      return null;
+    }
+    setStatus('replaying', { issue });
+    const gh = github();
+    const name = title ?? (gh.configured ? (await gh.getIssue(issue).catch(() => null))?.title : null);
+    const state = await buildRepro({ dataDir: DATA, issue, title: name, finding, persona, report, rel, build: readBuild(DATA), baseUrl: BASE_URL, play: (s, d) => play(s, d, persona), log });
+    if (gh.configured && !flag('quiet')) await publishRepro({ gh, state, scenario: loadScenario(DATA, issue), secrets: secretValues() }).catch((e) => log(`repro #${issue}: issue not updated, ${e.message}`));
+    return state;
+  } catch (e) {
+    log(`repro #${issue}: ${e.message}`);
+    return null;
+  }
+}
+
+/** Replays for the issues the triage just filed. When the window is nearly spent they wait in the queue. */
+async function reproNew(t, personas) {
+  const created = (t?.applied ?? []).filter((a) => a.action === 'create' && a.source);
+  const out = [];
+  for (const a of created) {
+    if (!(await mayAsk())) {
+      enqueueTask(QUEUE, 'repro', a.issue.number);
+      log(`repro #${a.issue.number}: left in the queue, the window is nearly spent`);
+      continue;
+    }
+    const s = await makeRepro({ issue: a.issue.number, title: a.title, ...a.source }, personas);
+    if (s) out.push(s);
+  }
+  return out;
+}
+
+/** Plays the replays of issues whose fix reached the test site. Costs no model calls unless the interface moved. */
+async function replayFixed(personas, opts = {}) {
+  try {
+    setStatus('replaying');
+    return await checkFixes({ dataDir: DATA, gh: github(), build: readBuild(DATA), personas, play, baseUrl: BASE_URL, secrets: secretValues(), mayAsk, log, quiet: Boolean(flag('quiet')), ...opts });
+  } catch (e) {
+    log(`replay: ${e.message}`);
+    return [];
+  }
+}
+
+async function replayAndTell(personas, opts) {
+  const checks = await replayFixed(personas, opts);
+  const lines = describeChecks(checks);
+  if (checks.length) renderSite(DATA, personas);
+  if (lines.length && !flag('no-notify')) await sendTelegram(`QA-агенты${lines.join('\n')}`);
+  return checks;
+}
+
 function installTraceViewer() {
   const target = path.join(DATA, 'trace-viewer');
   if (existsSync(path.join(target, 'index.html'))) return;
@@ -122,7 +218,7 @@ async function waitForLimit() {
  * new account, whose secrets file sits next to the data folder, not in the
  * served run folder. Returns what the run needs and a cleanup to call after it.
  */
-async function prepareAccounts(persona) {
+async function prepareAccounts(persona, { snapshot: wanted = true } = {}) {
   if (persona.account === 'guest') return { secretsFile: null, snapshot: null, cleanup: async () => {} };
   if (persona.account === 'fresh') {
     const swept = await sweepFreshAccounts().catch((e) => (log(`fresh: sweep failed, ${e.message}`), 0));
@@ -141,17 +237,24 @@ async function prepareAccounts(persona) {
       },
     };
   }
+  if (!wanted) return { secretsFile: SECRETS_FILE, snapshot: null, cleanup: async () => {} };
   const snapshot = await snapshotAccounts(ACCOUNTS[persona.account] ?? [], readSecrets(SECRETS_FILE));
   return { secretsFile: SECRETS_FILE, snapshot, cleanup: async () => {} };
 }
 
-async function runPersona(base, deploy = null, release = null) {
+async function runPersona(base, deploy = null, release = null, { selfcheck = false } = {}) {
   const startedAt = new Date().toISOString();
-  const runDir = path.join(DATA, 'runs', base.id, startedAt.replace(/[:.]/g, '-'));
+  const stamp = startedAt.replace(/[:.]/g, '-');
+  // A self-check lives apart: its findings are about errors that are not in the app.
+  const runDir = selfcheck ? path.join(DATA, 'selfcheck', stamp) : path.join(DATA, 'runs', base.id, stamp);
   mkdirSync(runDir, { recursive: true });
   const seed = Number(flagValue('seed') ?? (Date.now() & 0x7fffffff));
-  // The persona of this run: its goals drawn from the pool by the seed.
-  const { body, goals } = pickGoals(base, seed);
+  // The persona of this run: from its pool it gets the goals it has not had for
+  // the longest time. A seed given by hand repeats the draw of the seed alone.
+  const last = flagValue('seed') ? undefined : lastGoals(readHistory(DATA), base.id);
+  const { body, goals } = selfcheck ? selfcheckGoals(base) : pickGoals(base, seed, last);
+  const planted = selfcheck ? pickPlants(seed) : null;
+  const build = readBuild(DATA);
   const persona = { ...base, body };
   const plan = planEvents(seed, { browser: persona.browser ?? 'chromium' });
   let accounts;
@@ -159,8 +262,9 @@ async function runPersona(base, deploy = null, release = null) {
     accounts = await prepareAccounts(persona);
   } catch (e) {
     log(`${persona.id}: accounts failed, ${e.message}`);
-    const meta = { persona: persona.id, startedAt, durationMs: 0, model: MODELS.persona, plan, goals, browser: persona.browser ?? 'chromium', status: 'error', error: `аккаунт не подготовлен: ${e.message}`, deploy: null, release };
+    const meta = { persona: persona.id, startedAt, durationMs: 0, model: MODELS.persona, plan, goals, browser: persona.browser ?? 'chromium', status: 'error', error: `аккаунт не подготовлен: ${e.message}`, deploy: null, release, build };
     writeFileSync(path.join(runDir, 'meta.json'), JSON.stringify(meta, null, 2));
+    if (!selfcheck) recordRun(DATA, historyEntry({ persona, meta, report: null, verify: null }));
     return { persona, meta, report: null, verify: null, rel: path.relative(DATA, runDir).split(path.sep).join('/') };
   }
   const accountState = accounts.snapshot && !accounts.snapshot.FRESH ? describeSnapshot(accounts.snapshot) : [];
@@ -177,9 +281,15 @@ async function runPersona(base, deploy = null, release = null) {
   });
   writeFileSync(path.join(runDir, 'prompt.md'), prompt);
   writeGameFiles(runDir);
-  const mcpConfig = writeMcpConfig(runDir, persona, { secretsFile: accounts.secretsFile });
+  let initScript = null;
+  if (planted) {
+    // Outside the run folder: the persona reads files there.
+    initScript = path.join(DATA, '..', 'selfcheck-init.js');
+    writeFileSync(initScript, plantScript(planted, new URL(BASE_URL).host));
+  }
+  const mcpConfig = writeMcpConfig(runDir, persona, { secretsFile: accounts.secretsFile, initScript });
   log(`${persona.id}: start, seed ${seed}, ${persona.browser ?? 'chromium'}, goals ${goals.length}, events ${plan.events.map((e) => e.kind).join(', ') || 'none'}, games ${plan.games.exits.join('/')}`);
-  setStatus('running', { persona: persona.id, name: persona.name, mode: release ? 'release' : deploy ? 'deploy' : 'manual' });
+  setStatus('running', { persona: persona.id, name: persona.name, mode: selfcheck ? 'selfcheck' : release ? 'release' : deploy ? 'deploy' : 'manual' });
 
   const r = await runClaude({
     prompt,
@@ -205,6 +315,15 @@ async function runPersona(base, deploy = null, release = null) {
 
   // The trace lives in out/traces; the session log is the full list of tool calls.
   const tracesDir = path.join(runDir, 'out', 'traces');
+  // Read before the raw trace is packed: errors with their time, pages, planted errors that fired.
+  let facts = { errors: [], documents: [], plants: [] };
+  try {
+    facts = readTrace(tracesDir);
+    writeErrors(runDir, facts.errors);
+  } catch (e) {
+    log(`${persona.id}: trace not read: ${e.message}`);
+  }
+  const pages = pageNames([...facts.documents, ...visitedUrls(path.join(runDir, 'stream.jsonl'))], BASE_URL);
   if (existsSync(tracesDir)) {
     try {
       zipDir(tracesDir, path.join(runDir, 'trace.zip'));
@@ -233,6 +352,7 @@ async function runPersona(base, deploy = null, release = null) {
     deploy: deploy ? { shas: deploy.shas, summary: deploy.summary, focus: deploy.focus } : null,
     release,
     account: accounts.snapshot,
+    build,
   };
   writeFileSync(path.join(runDir, 'meta.json'), JSON.stringify(meta, null, 2));
   if (report) writeFileSync(path.join(runDir, 'report.json'), JSON.stringify(report, null, 2));
@@ -244,13 +364,99 @@ async function runPersona(base, deploy = null, release = null) {
     verify = await verifyRun({ runDir, report, persona, rules: readFileSync(path.join(here, 'rules.md'), 'utf8'), accepted: known({ forVerifier: true }) });
     log(`${persona.id}: verified, ${verify.error ? `error: ${verify.error.slice(0, 120)}` : (verify.findings ?? []).map((v) => `${v.id} ${v.verdict}`).join(', ')}`);
   }
-  return { persona, meta, report, verify, rel: path.relative(DATA, runDir).split(path.sep).join('/') };
+  const rel = path.relative(DATA, runDir).split(path.sep).join('/');
+  if (selfcheck) return { persona, meta, report, verify, rel, runDir, planted, shown: facts.plants.filter((p) => planted.includes(p)) };
+  recordRun(DATA, historyEntry({ persona, meta, report, verify, pages }));
+  return { persona, meta, report, verify, rel };
+}
+
+function selfcheckGoals(base) {
+  const pool = goalPool(base.body);
+  const list = ['**Цели на сегодня.**', ...SELF_GOALS.map((g, i) => `${i + 1}. ${g}`)];
+  const body = pool ? [...pool.lines.slice(0, pool.start), ...list, ...pool.lines.slice(pool.end)].join('\n').trim() : `${base.body}\n\n${list.join('\n')}`;
+  return { body, goals: SELF_GOALS };
+}
+
+/** Keeps the numbers of every self-check and the whole run of the last one. */
+function pruneSelfchecks() {
+  const root = path.join(DATA, 'selfcheck');
+  for (const d of readdirSync(root).sort().reverse().slice(1)) {
+    for (const f of readdirSync(path.join(root, d))) if (f !== 'result.json') rmSync(path.join(root, d, f), { recursive: true, force: true });
+  }
+}
+
+async function runSelfcheck(personas, id = null) {
+  // Guests only: planted errors on a living account would leave real traces in it.
+  const guests = personas.filter((p) => p.account === 'guest');
+  const seed = Number(flagValue('seed') ?? Math.floor(Date.now() / 1000));
+  const base = id ? guests.find((p) => p.id === id) : guests[seed % guests.length];
+  if (!base) throw new Error(`self-check needs a guest persona: ${guests.map((p) => p.id).join(', ')}`);
+  const run = await runPersona(base, null, null, { selfcheck: true });
+  if (!run.report) {
+    log(`selfcheck: no report, ${run.meta.status}`);
+    if (!flag('no-notify')) await sendTelegram(`QA-агенты, проверка самих агентов: отчёта нет (${run.meta.status})`);
+    return;
+  }
+  const result = await gradeSelfcheck(run);
+  log(`selfcheck: ${base.id}, planted ${result.planted.join(' ')}, shown ${result.shown.join(' ') || 'none'}, found ${result.found.join(' ') || 'none'}`);
+  pruneSelfchecks();
+  renderSite(DATA, personas);
+  if (!flag('no-notify')) await sendTelegram(describeSelfcheck(result));
+}
+
+async function runMissed(personas) {
+  setStatus('reviewing');
+  const items = await reviewMissed({ dataDir: DATA, gh: github(), personas, rules: readFileSync(path.join(here, 'rules.md'), 'utf8'), history: readHistory(DATA) });
+  log(`missed: ${items ? `${items.length} bug(s)` : 'nothing new'}`);
+  renderSite(DATA, personas);
+  if (items?.length && !flag('no-notify')) await sendTelegram(describeMissed(items, PAGE_URL));
+}
+
+/** The run an issue was filed from, for a replay asked for by its number. */
+function sourceOf(issue) {
+  const item = loadKnowledge(DATA).items.find((i) => i.kind === 'issue' && i.issue?.number === issue && existsSync(path.join(DATA, i.source.run, 'stream.jsonl')));
+  return item ? { issue, rel: item.source.run, finding: item.source.finding } : null;
+}
+
+async function runTask(job, personas) {
+  log(`task: ${job.kind}${job.issue ? ` #${job.issue}` : ''}`);
+  const decision = await waitForLimit();
+  if (decision.action === 'skip') return log(`task ${job.kind}: skipped, ${decision.reason}`);
+  if (job.kind === 'selfcheck') return runSelfcheck(personas);
+  if (job.kind === 'missed') return runMissed(personas);
+  const source = sourceOf(job.issue);
+  if (source) await makeRepro(source, personas);
+  return renderSite(DATA, personas);
 }
 
 async function main() {
   mkdirSync(DATA, { recursive: true });
   installTraceViewer();
   const personas = loadPersonas(path.join(here, 'personas'));
+  const filled = backfill(DATA, personas, BASE_URL);
+  if (filled) log(`history: ${filled} kept runs written to history.jsonl`);
+  if (flag('repro') || flag('replay')) {
+    const issues = ids.map(Number);
+    if (!issues.length || issues.some((n) => !Number.isInteger(n))) throw new Error('give issue numbers');
+    if (flag('replay')) await replayAndTell(personas, { only: issues });
+    else {
+      for (const n of issues) {
+        const source = sourceOf(n);
+        if (source) await makeRepro(source, personas);
+        else log(`repro #${n}: no kept run`);
+      }
+    }
+    renderSite(DATA, personas);
+    return setStatus('idle');
+  }
+  if (flag('selfcheck')) {
+    await runSelfcheck(personas, ids[0] ?? null);
+    return setStatus('idle');
+  }
+  if (flag('missed')) {
+    await runMissed(personas);
+    return setStatus('idle');
+  }
   const chosen = ids.length ? personas.filter((p) => ids.includes(p.id)) : personas.filter(isRunnable);
   const unknown = ids.filter((id) => !personas.some((p) => p.id === id));
   if (unknown.length) throw new Error(`unknown persona: ${unknown.join(', ')}`);
@@ -299,9 +505,10 @@ async function main() {
     renderSite(DATA, personas);
   }
   const t = await triage(runs);
+  const repros = await reproNew(t, personas);
   renderSite(DATA, personas);
   setStatus('idle');
-  if (!flag('no-notify')) await sendTelegram(summarize(runs, { pending: pendingCount(), pageUrl: PAGE_URL, decision, triage: t }));
+  if (!flag('no-notify')) await sendTelegram(summarize(runs, { pending: pendingCount(), pageUrl: PAGE_URL, decision, triage: t, repros }));
 }
 
 /**
@@ -310,7 +517,7 @@ async function main() {
  * repeats while deploys keep arriving.
  */
 async function runQueue(personas) {
-  const queueDir = process.env.QA_AGENTS_QUEUE ?? path.join(DATA, '..', 'queue');
+  const queueDir = QUEUE;
   const runnable = personas.filter(isRunnable);
   for (;;) {
     // Manual runs from the page go first: someone is waiting for them.
@@ -332,8 +539,9 @@ async function runQueue(personas) {
             renderSite(DATA, personas);
           }
           const t = await triage(runs);
+          const repros = await reproNew(t, personas);
           renderSite(DATA, personas);
-          if (!flag('no-notify')) await sendTelegram(summarize(runs, { pending: pendingCount(), pageUrl: PAGE_URL, decision, deploy: { head: 'ручной запуск со страницы' }, triage: t }));
+          if (!flag('no-notify')) await sendTelegram(summarize(runs, { pending: pendingCount(), pageUrl: PAGE_URL, decision, deploy: { head: 'ручной запуск со страницы' }, triage: t, repros }));
         }
       }
       dropJobs(queueDir, [manual]);
@@ -354,11 +562,22 @@ async function runQueue(personas) {
       continue;
     }
     const jobs = readQueue(queueDir);
-    if (!jobs.length) {
-      setStatus('idle');
-      return;
-    }
     currentJobs = jobs.map((j) => j.file);
+    // Before any wait for the limit: the replays need no model, and a deploy is
+    // when a fix arrives. Without a deploy this catches issues moved by hand.
+    await replayAndTell(personas);
+    if (!jobs.length) {
+      const [task] = readTasks(queueDir);
+      if (!task) {
+        setStatus('idle');
+        return;
+      }
+      currentJobs = [task.file];
+      await runTask(task, personas).catch((e) => log(`task ${task.kind}: ${e.message}`));
+      dropJobs(queueDir, [task]);
+      currentJobs = [];
+      continue;
+    }
     setStatus('planning', { shas: jobs.map((j) => j.sha) });
     const { shas, text } = combineJobs(jobs);
     log(`queue: ${shas.join(', ')}`);
@@ -394,11 +613,12 @@ ${plan.error.slice(0, 200)}`);
       renderSite(DATA, personas);
     }
     const t = await triage(runs);
+    const repros = await reproNew(t, personas);
     renderSite(DATA, personas);
     dropJobs(queueDir, jobs);
     currentJobs = [];
     setStatus('idle');
-    if (!flag('no-notify')) await sendTelegram(summarize(runs, { pending: pendingCount(), pageUrl: PAGE_URL, decision, deploy: { head, summary: plan.summary }, triage: t }));
+    if (!flag('no-notify')) await sendTelegram(summarize(runs, { pending: pendingCount(), pageUrl: PAGE_URL, decision, deploy: { head, summary: plan.summary }, triage: t, repros }));
   }
 }
 
@@ -431,8 +651,11 @@ async function runRelease(job, runnable, personas) {
     renderSite(DATA, personas);
   }
   const t = await triage(runs);
+  const repros = await reproNew(t, personas);
+  // Bugs proved fixed must not come back with the release.
+  const checks = await replayFixed(personas, { mode: 'release', limit: 30 });
   renderSite(DATA, personas);
-  const text = summarize(runs, { pending: pendingCount(), pageUrl: PAGE_URL, decision, deploy: { head }, triage: t });
+  const text = summarize(runs, { pending: pendingCount(), pageUrl: PAGE_URL, decision, deploy: { head }, triage: t, repros, checks });
   if (!flag('no-notify')) await sendTelegram(text);
   // The first line repeats the head the comment already starts with.
   await commentPr(text.split('\n').slice(1).join('\n').trim());

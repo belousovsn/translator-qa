@@ -40,6 +40,32 @@ export function readReleases(queueDir) {
   return jobs.map((j) => ({ ...j, superseded: newest.get(j.pr) !== j }));
 }
 
+/**
+ * Small jobs of the runner itself: task-<time>-<kind>[-<issue>].json. The name
+ * says everything, so cron and the page's API can put one with a plain write.
+ *   selfcheck  planted errors for one persona
+ *   missed     why people's bugs were not found by the personas
+ *   repro      write the replay of one issue
+ */
+export const TASKS = ['repro', 'missed', 'selfcheck'];
+
+export function readTasks(queueDir) {
+  if (!existsSync(queueDir)) return [];
+  return readdirSync(queueDir)
+    .sort()
+    .flatMap((f) => {
+      const m = f.match(/^task-[0-9A-Za-z]+-([a-z]+)(?:-(\d+))?\.json$/);
+      return m && TASKS.includes(m[1]) ? [{ file: f, kind: m[1], issue: m[2] ? Number(m[2]) : null }] : [];
+    });
+}
+
+export function enqueueTask(queueDir, kind, issue = null) {
+  mkdirSync(queueDir, { recursive: true });
+  const name = `task-${new Date().toISOString().replace(/[-:.]/g, '')}-${kind}${issue ? `-${issue}` : ''}.json`;
+  writeFileSync(path.join(queueDir, name), '{}');
+  return name;
+}
+
 export function dropJobs(queueDir, jobs) {
   for (const j of jobs) rmSync(path.join(queueDir, j.file), { force: true });
 }

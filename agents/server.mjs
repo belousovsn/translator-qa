@@ -4,7 +4,7 @@
 //
 //   GET  /agents/api/status   what the runner is doing and what waits in the queue
 //   POST /agents/api/run      {"personas": ["novice-ru-phone"]}  queue a manual run
-//   POST /agents/api/decide   {"run": "runs/<persona>/<time>", "finding": "F2", "decision": "issue|skipped|accepted|not-bug"}
+//   POST /agents/api/decide   {"run": "runs/<persona>/<time>", "finding": "F2", "decision": "issue|skipped|accepted|not-bug", "reason": "optional"}
 //   POST /agents/api/undo     {"id": "K3"}
 //
 // It only writes a job file and wakes the worker; the run itself goes through
@@ -14,12 +14,13 @@ import { spawn } from 'node:child_process';
 import { existsSync, openSync, readFileSync } from 'node:fs';
 import { addItem, decisionFor, USER_DECISIONS, github, issueFromFinding, loadKnowledge, removeItem, saveKnowledge } from './lib/knowledge.mjs';
 import { renderSite } from './lib/site.mjs';
+import { issueFacts } from './lib/triage.mjs';
 import { mergeFindings } from './lib/verify.mjs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isRunnable, loadPersonas } from './lib/personas.mjs';
-import { enqueueManual, readManual, readQueue } from './lib/planner.mjs';
+import { enqueueManual, enqueueTask, readManual, readQueue, readTasks } from './lib/planner.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.resolve(process.env.QA_AGENTS_HOME ?? path.join(here, '.data'));
@@ -47,6 +48,7 @@ function status() {
     queue: [
       ...readManual(QUEUE).map((j) => ({ kind: 'manual', file: j.file, personas: j.personas, at: j.at })),
       ...readQueue(QUEUE).map((j) => ({ kind: 'deploy', file: j.file, sha: j.sha })),
+      ...readTasks(QUEUE).map((j) => ({ kind: 'task', file: j.file, task: j.kind, issue: j.issue })),
     ].filter((j) => !(s.jobs ?? []).includes(j.file)),
   };
 }
@@ -68,7 +70,7 @@ function decide(body) {
   return job;
 }
 
-async function decideNow({ run, finding: findingId, decision }) {
+async function decideNow({ run, finding: findingId, decision, reason }) {
   if (!USER_DECISIONS.includes(decision)) throw fail(400, 'unknown decision');
   if (typeof run !== 'string' || !/^runs\/[a-z0-9-]+\/[0-9TZ-]+$/.test(run)) throw fail(400, 'bad run');
   const dir = path.join(DATA, run);
@@ -86,11 +88,17 @@ async function decideNow({ run, finding: findingId, decision }) {
   const persona = loadPersonas(path.join(here, 'personas')).find((p) => p.id === meta.persona) ?? { name: meta.persona, device: '?', locale: '?' };
   let issue = null;
   if (decision === 'issue') {
-    const created = await github().createIssue(issueFromFinding({ finding, persona, runRel: run, pageUrl: process.env.QA_AGENTS_PAGE_URL }));
+    const created = await github().createIssue(issueFromFinding({ finding, persona, runRel: run, pageUrl: process.env.QA_AGENTS_PAGE_URL, facts: issueFacts({ meta, report, persona, finding }) }));
     issue = { number: created.number, url: created.html_url, state: created.state };
   }
-  const item = addItem(k, { kind: decision, finding, runRel: run, persona: meta.persona, issue, reason: decision === 'skipped' ? triageSkip?.reason : null });
+  // Why it is not a bug teaches the verifier more than the bare verdict.
+  const why = typeof reason === 'string' && reason.trim() ? reason.replace(/\s+/g, ' ').trim().slice(0, 300) : null;
+  const item = addItem(k, { kind: decision, finding, runRel: run, persona: meta.persona, issue, reason: why ?? (decision === 'skipped' ? triageSkip?.reason : null) });
   saveKnowledge(DATA, k);
+  if (issue) {
+    enqueueTask(QUEUE, 'repro', issue.number);
+    wakeWorker();
+  }
   return { item };
 }
 

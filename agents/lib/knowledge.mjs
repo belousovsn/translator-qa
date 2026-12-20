@@ -64,7 +64,7 @@ export function removeItem(k, id) {
 }
 
 const place = (i) => [i.where?.screen, i.where?.element].filter(Boolean).join(' · ');
-const line = (i) => `- **${i.id}.** ${place(i) ? `${place(i)}: ` : ''}${i.observed}${i.rule ? ` (${i.rule})` : ''}`;
+const line = (i) => `- **${i.id}.** ${place(i) ? `${place(i)}: ` : ''}${i.observed}${i.rule ? ` (${i.rule})` : ''}${i.kind === 'not-bug' && i.reason ? `. Почему не баг: ${i.reason}` : ''}`;
 
 /**
  * The known items as the persona and the verifier read them. Closed issues are
@@ -106,6 +106,7 @@ export function github({ token = process.env.QA_AGENTS_GITHUB_TOKEN, repo = proc
     configured: Boolean(token && repo),
     repo,
     createIssue: (issue) => call('POST', '/issues', issue),
+    updateIssue: (n, patch) => call('PATCH', `/issues/${n}`, patch),
     getIssue: (n) => call('GET', `/issues/${n}`),
     // A pull request takes comments through the issues endpoint.
     comment: (n, body) => call('POST', `/issues/${n}/comments`, { body }),
@@ -124,7 +125,7 @@ export function github({ token = process.env.QA_AGENTS_GITHUB_TOKEN, repo = proc
 }
 
 /** Title and body of the issue filed from a finding. */
-export function issueFromFinding({ finding, persona, runRel, pageUrl }) {
+export function issueFromFinding({ finding, persona, runRel, pageUrl, facts = [] }) {
   const w = finding.where ?? {};
   const where = [w.screen, w.element].filter(Boolean).join(' · ');
   const title = `QA-агент: ${where ? `${where}: ` : ''}${finding.observed}`.replace(/\s+/g, ' ').slice(0, 120);
@@ -136,6 +137,7 @@ export function issueFromFinding({ finding, persona, runRel, pageUrl }) {
     finding.expected ? `**Ожидалось:** ${finding.expected}` : null,
     `**Что видно:** ${finding.observed}`,
     finding.rule ? `**Правило:** ${finding.rule} из \`translator-qa/agents/rules.md\`` : null,
+    ...facts,
     '',
     link ? `Скриншот, трейс и ход прохождения: ${link} (страница за паролем).` : null,
     '',

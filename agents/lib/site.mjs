@@ -4,6 +4,11 @@ import { isRunnable } from './personas.mjs';
 import { describeSnapshot } from './accounts.mjs';
 import { isShown, mergeFindings, VERDICTS } from './verify.mjs';
 import { decisionFor, DECISIONS, loadKnowledge } from './knowledge.mjs';
+import { goalCoverage, pageCoverage, quality, readHistory } from './coverage.mjs';
+import { goalPool } from './goals.mjs';
+import { CAUSES, loadMissed } from './missed.mjs';
+import { listRepros, STATUS as REPRO } from './repro.mjs';
+import { listSelfchecks, PLANTS } from './selfcheck.mjs';
 
 export const KEEP_RUNS = 2;
 
@@ -66,10 +71,22 @@ export function pendingFindings(dataDir, personas, k = loadKnowledge(dataDir)) {
   return out.sort((a, b) => (ORDER[a.finding.severity] ?? 3) - (ORDER[b.finding.severity] ?? 3) || b.run.meta.startedAt.localeCompare(a.run.meta.startedAt));
 }
 
-/** Runs older than the last KEEP_RUNS that may go: none of their findings waits for Sergey. */
+/**
+ * Runs an open issue points at: its screenshot and trace are the evidence, and
+ * the replay is written from its steps. One run per issue, the first sighting.
+ */
+export function evidenceRuns(k) {
+  const first = new Map();
+  for (const i of k.items) if (i.kind === 'issue' && i.issue?.number && !first.has(i.issue.number)) first.set(i.issue.number, i);
+  return new Set([...first.values()].filter((i) => i.issue.state !== 'closed').map((i) => i.source?.run));
+}
+
+/** Runs older than the last KEEP_RUNS that may go: nothing in them waits for Sergey and no open issue needs them. */
 export function prunableRuns(dataDir, personaId, k = loadKnowledge(dataDir)) {
+  const evidence = evidenceRuns(k);
   return listRuns(dataDir, personaId)
     .slice(KEEP_RUNS)
+    .filter((run) => !evidence.has(run.rel))
     .filter((run) => !run.report || !mergeFindings(run.report, run.verify).some((f) => isPending(k, run, f)));
 }
 
@@ -103,12 +120,14 @@ function renderRun(run, i, k = { items: [] }) {
     <strong>${esc(fmtDate(meta.startedAt))}</strong>
     <span class="badge s-${esc(meta.status)}">${esc(STATUS[meta.status] ?? meta.status)}</span>
     ${meta.deploy ? `<span class="badge">после деплоя ${esc(meta.deploy.shas.map((x) => x.slice(0, 7)).join(', '))}</span>` : ''}
+    ${meta.build ? `<span class="badge">сборка ${esc(meta.build.sha.slice(0, 7))}</span>` : ''}
     ${meta.release ? `<span class="badge">релиз PR #${esc(meta.release.pr)}</span>` : ''}
     <span class="muted">${minutes != null ? `${minutes} мин · ` : ''}${meta.numTurns ?? '?'} ходов · ${esc(meta.model)} · ${esc(meta.browser ?? 'chromium')} · зерно ${meta.plan?.seed ?? '?'} · события: ${events}${meta.plan?.games ? ` · игры: ${meta.plan.games.mode === 'mock' ? 'мок' : 'настоящие'}, выходы ${esc(meta.plan.games.exits.join(', '))}` : ''}</span>
   </div>`;
   const links = `<div class="links">
     ${existsSync(path.join(run.dir, 'trace.zip')) ? `<a class="trace" data-trace="${esc(run.rel)}/trace.zip" href="#">Трейс</a>` : ''}
     ${meta.sessionLog ? `<a href="${esc(run.rel)}/${esc(meta.sessionLog)}">Журнал вызовов</a>` : ''}
+    ${existsSync(path.join(run.dir, 'errors.md')) ? `<a href="${esc(run.rel)}/errors.md">Ошибки консоли и сети</a>` : ''}
     <a href="${esc(run.rel)}/stream.jsonl">Поток Claude</a>
   </div>`;
   if (!r) {
@@ -154,6 +173,7 @@ function renderRun(run, i, k = { items: [] }) {
       <div>${f.verdict === 'missed' ? '' : 'Увидел: '}${esc(f.observed)}</div>
       ${f.originalObserved ? `<div class="muted">Агент писал: ${esc(f.originalObserved)}</div>` : ''}
       ${f.reason ? `<div class="muted">Проверка: ${esc(f.reason)}</div>` : ''}
+      ${f.errors?.length ? `<div class="muted">Ошибки рядом: ${esc(f.errors.join(' | '))}</div>` : ''}
       ${shot ? `<a href="${esc(shot)}"><img src="${esc(shot)}" alt="${esc(f.id)}" loading="lazy"></a>` : ''}
       ${renderDecision(f)}
     </li>`;
@@ -208,6 +228,73 @@ function renderKnowledge(k) {
     })
     .join('');
   return `<details class="knowledge"><summary>Решения по находкам (${k.items.length})</summary><ul>${rows}</ul></details>`;
+}
+
+const day = (iso) => (iso ? esc(fmtDate(iso).slice(0, 5)) : 'никогда');
+
+const CHECK = { passed: 'исправлено', failed: 'всё ещё видно', broken: 'не дошёл до проверки', blocked: 'стенд не ответил' };
+
+/** Replays of filed bugs: did the bug show up, and what the last look after the fix said. */
+function renderRepros(dataDir, k) {
+  const all = listRepros(dataDir);
+  if (!all.length) return '';
+  const url = new Map(k.items.filter((i) => i.issue?.number).map((i) => [i.issue.number, i.issue.url]));
+  const rows = all
+    .map((s) => {
+      const last = s.checks?.at(-1);
+      const has = (f) => existsSync(path.join(dataDir, 'repro', String(s.issue), f));
+      const result = last ? `${CHECK[last.outcome] ?? esc(last.outcome)} на сборке ${esc((last.build ?? '?').slice(0, 7))}, ${day(last.at)}` : s.fixedSince ? 'ждёт проверки исправления' : 'ждёт исправления';
+      const tone = last?.outcome === 'passed' ? 'ok' : last?.outcome === 'failed' ? 'bad' : '';
+      const why = s.why && !s.repro ? `<div class="muted">${esc(s.why.slice(0, 240))}</div>` : '';
+      return `<tr><td><a href="${esc(url.get(s.issue) ?? '#')}">#${esc(s.issue)}</a></td>
+        <td>${esc((s.title ?? s.observed ?? '').replace(/^QA-агент:\s*/, '').slice(0, 140))}${why}</td>
+        <td>${esc(REPRO[s.status] ?? s.status)}${s.repro ? `, ${s.repro.failed} из ${s.repro.total}` : ''}</td>
+        <td class="${tone}">${s.repro ? result : ''}</td>
+        <td>${has('last.png') ? `<a href="repro/${esc(s.issue)}/last.png">снимок</a>` : ''} ${has('trace.zip') ? `<a class="trace" data-trace="repro/${esc(s.issue)}/trace.zip" href="#">трейс</a>` : ''}</td></tr>`;
+    })
+    .join('');
+  const usable = all.filter((s) => s.repro).length;
+  return `<details class="block" id="repro"><summary>Повторы багов без ИИ (повторяются ${usable} из ${all.length})</summary><div class="scroll"><table><tr><th>Задача</th><th>Что</th><th>Повтор</th><th>Исправление</th><th></th></tr>${rows}</table></div></details>`;
+}
+
+function renderCoverage(dataDir, personas, k) {
+  const history = readHistory(dataDir);
+  if (!history.length) return '';
+  const goals = goalCoverage(history, personas, goalPool)
+    .map((r) => `<tr><td>${day(r.last)}</td><td>${r.visits}</td><td>${esc(r.persona.name.split(',')[0])}</td><td>${esc(r.persona.device)}, ${esc(r.persona.locale)}</td><td>${esc(r.goal)}${r.reached === false ? ' <span class="bad">в последний раз не дошёл</span>' : ''}</td></tr>`)
+    .join('');
+  const pages = pageCoverage(history)
+    .map((r) => `<tr><td>${day(r.last)}</td><td>${r.visits}</td><td>${esc(r.page)}</td><td>${esc(r.who.join('; '))}</td></tr>`)
+    .join('');
+  const name = new Map(personas.map((p) => [p.id, p.name.split(',')[0]]));
+  const right = quality(history, k)
+    .map((r) => `<tr><td>${esc(name.get(r.persona) ?? r.persona)}</td><td>${r.runs}</td><td>${r.shown}</td><td>${r.dropped}</td><td>${r.notBug}</td></tr>`)
+    .join('');
+  return `<details class="block" id="coverage"><summary>Покрытие: где агенты были</summary>
+    <div class="muted">Сверху то, где не были дольше всего. Следующий прогон берёт цели сверху.</div>
+    <h4>Цели</h4><div class="scroll"><table><tr><th>Были</th><th>Раз</th><th>Кто</th><th>Устройство и язык</th><th>Цель</th></tr>${goals}</table></div>
+    <h4>Страницы и игры</h4><div class="scroll"><table><tr><th>Были</th><th>Раз</th><th>Что</th><th>Кто</th></tr>${pages}</table></div>
+    <h4>Точность за 60 дней</h4><div class="scroll"><table><tr><th>Кто</th><th>Прогонов</th><th>Прошло проверку</th><th>Отсеял проверяющий</th><th>Отмечено «не баг»</th></tr>${right}</table></div></details>`;
+}
+
+function renderSelfchecks(dataDir) {
+  const all = listSelfchecks(dataDir);
+  if (!all.length) return '';
+  const rows = all
+    .map((r) => `<tr><td>${day(r.at)}</td><td>${esc(r.name.split(',')[0])}</td><td>${r.found.length} из ${r.shown.length}</td><td>${r.missed.map((p) => esc(PLANTS[p]?.what ?? p)).join('<br>') || 'ничего'}</td></tr>`)
+    .join('');
+  return `<details class="block" id="selfcheck"><summary>Проверка самих агентов: в последний раз нашли ${all[0].found.length} из ${all[0].shown.length}</summary>
+    <div class="muted">Раз в месяц в браузер одного персонажа подкладываются ошибки. Считаются только те, что были на экране.</div>
+    <div class="scroll"><table><tr><th>Когда</th><th>Кто</th><th>Нашёл</th><th>Пропустил</th></tr>${rows}</table></div></details>`;
+}
+
+function renderMissed(dataDir) {
+  const { items } = loadMissed(dataDir);
+  if (!items.length) return '';
+  const rows = items
+    .map((i) => `<tr><td><a href="${esc(i.url)}">#${esc(i.issue)}</a></td><td>${esc(i.title)}</td><td>${esc(CAUSES[i.cause] ?? i.cause)}<div class="muted">${esc(i.why)}</div></td><td>${esc(i.change)}</td></tr>`)
+    .join('');
+  return `<details class="block" id="missed"><summary>Что нашли люди, а не агенты (${items.length})</summary><div class="scroll"><table><tr><th>Задача</th><th>Что</th><th>Почему пропустили</th><th>Что поменять</th></tr>${rows}</table></div></details>`;
 }
 
 export function renderSite(dataDir, personas) {
@@ -274,6 +361,7 @@ ul,ol { padding-left:20px; margin:4px 0; }
 .decide { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; } .decide button, .knowledge button { font:inherit; font-size:13px; color:var(--text); background:var(--card); border:1px solid var(--line); border-radius:6px; padding:3px 10px; cursor:pointer; } .decide button:hover { border-color:var(--muted); }
 .decision { margin-top:8px; font-size:14px; color:var(--muted); } button.link { font:inherit; font-size:13px; background:none; border:none; padding:0; color:var(--accent); text-decoration:underline; cursor:pointer; }
 .pending { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 16px; margin-top:12px; } .pending .finding { margin:10px 0; }
+.block { margin-top:12px; } .scroll { overflow-x:auto; } table { border-collapse:collapse; font-size:13px; width:100%; } th,td { text-align:left; vertical-align:top; padding:4px 10px 4px 0; border-bottom:1px solid var(--line); } th { color:var(--muted); font-weight:500; }
 .knowledge { margin-top:12px; } .knowledge li { margin:4px 0; } .finding:target { background:var(--tag); }
 .finding img { display:block; max-width:100%; max-height:320px; margin-top:6px; border:1px solid var(--line); border-radius:6px; }
 .links { display:flex; gap:14px; margin-top:10px; flex-wrap:wrap; } a { color:var(--accent); }
@@ -282,9 +370,13 @@ details:not(.persona):not(.run) > summary::before { content:'▸ '; color:var(--
 </style></head>
 <body><main>
 <h1>QA-агенты</h1>
-<div class="muted">Последние ${KEEP_RUNS} прогона каждого персонажа и старые, где что-то ждёт решения. Обновлено ${esc(fmtDate(new Date().toISOString()))}.</div>
+<div class="muted">Последние ${KEEP_RUNS} прогона каждого персонажа и старые, где что-то ждёт решения или на которые ссылается открытая задача. Обновлено ${esc(fmtDate(new Date().toISOString()))}.</div>
 <div class="status" id="status" hidden></div>
 ${renderPending(pendingFindings(dataDir, personas.filter(isRunnable), k))}
+${renderRepros(dataDir, k)}
+${renderCoverage(dataDir, personas.filter(isRunnable), k)}
+${renderSelfchecks(dataDir)}
+${renderMissed(dataDir)}
 ${renderKnowledge(k)}
 <div class="toolbar"><button type="button" class="primary" data-run="all">Запустить всех</button><button type="button" data-all="open">Развернуть всех</button><button type="button" data-all="close">Свернуть всех</button></div>
 ${sections}
@@ -324,9 +416,11 @@ async function post(url, body) {
 for (const b of document.querySelectorAll('[data-decide]')) {
   b.addEventListener('click', async () => {
     if (b.dataset.decide === 'issue' && !confirm('Завести задачу на GitHub по этой находке?')) return;
+    const reason = b.dataset.decide === 'not-bug' ? prompt('Почему это не баг? Можно оставить пустым: причину прочтёт проверяющий.') : '';
+    if (reason === null) return;
     for (const x of b.parentElement.querySelectorAll('button')) x.disabled = true;
     try {
-      await post('api/decide', { run: b.dataset.runRel, finding: b.dataset.finding, decision: b.dataset.decide });
+      await post('api/decide', { run: b.dataset.runRel, finding: b.dataset.finding, decision: b.dataset.decide, reason });
       location.reload();
     } catch (err) {
       alert('Не получилось: ' + err.message);
@@ -344,7 +438,8 @@ for (const b of document.querySelectorAll('[data-undo]')) {
 // Manual runs and the runner's state, through the small API next to the page.
 const names = Object.fromEntries(personas.map((d) => [d.dataset.id, d.querySelector('h2').textContent.split(',')[0]]));
 const runnableIds = [...document.querySelectorAll('.run-btn')].map((b) => b.dataset.run);
-const STATE = { running: 'идёт по сайту', verifying: 'проверяющий смотрит отчёт', planning: 'планировщик читает дифф', probing: 'проверяем лимит подписки', waiting: 'ждём сброса лимита' };
+const STATE = { running: 'идёт по сайту', verifying: 'проверяющий смотрит отчёт', planning: 'планировщик читает дифф', probing: 'проверяем лимит подписки', waiting: 'ждём сброса лимита', triaging: 'разборщик сверяет с доской', replaying: 'повторяем баги без ИИ', reviewing: 'разбираем, что пропустили агенты' };
+const TASK = { repro: 'повтор бага', missed: 'разбор пропущенных', selfcheck: 'проверка агентов' };
 const time = (iso) => new Date(iso).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 const box = document.getElementById('status');
 let wasBusy = false;
@@ -357,7 +452,7 @@ async function refresh() {
     const who = s.persona ? (names[s.persona] || s.persona) + ': ' : '';
     parts.push('Сейчас ' + who + (STATE[s.state] || s.state) + (s.since ? ' с ' + time(s.since) : '') + (s.until ? ', до ' + time(s.until) : ''));
   }
-  const q = (s.queue || []).map((j) => j.kind === 'manual' ? 'ручной: ' + j.personas.map((id) => names[id] || id).join(', ') : 'деплой ' + j.sha.slice(0, 7));
+  const q = (s.queue || []).map((j) => j.kind === 'manual' ? 'ручной: ' + j.personas.map((id) => names[id] || id).join(', ') : j.kind === 'task' ? TASK[j.task] + (j.issue ? ' #' + j.issue : '') : 'деплой ' + j.sha.slice(0, 7));
   if (q.length) parts.push('В очереди: ' + q.join('; '));
   box.textContent = parts.join('. ') || 'Сейчас ничего не идёт.';
   box.className = 'status' + (busy ? ' busy' : '');
