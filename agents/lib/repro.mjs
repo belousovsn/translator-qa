@@ -19,6 +19,7 @@ export const STATUS = {
   reproduced: 'повторяется',
   flaky: 'повторяется через раз',
   'not-reproduced': 'не повторился',
+  'account-changed': 'повторить нельзя, аккаунт уже изменён',
   'not-scriptable': 'сценарием не проверить',
   broken: 'сценарий не получился',
 };
@@ -35,6 +36,14 @@ export const GRACE_MS = 45 * 60_000;
 const RETRY_MS = 24 * 3600_000;
 /** Calls of the writer: the last one only judges. */
 const MAX_ROUNDS = 7;
+
+/** When a run started, from its folder: runs/<persona>/2026-12-19T20-57-27-843Z. */
+export function runStart(rel) {
+  const m = String(rel ?? '').match(/(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d{3})Z$/);
+  return m ? `${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z` : null;
+}
+const accountsOf = (persona) => (ACCOUNTS[persona.account] ?? []).map((k) => `QA_${k}`);
+const deletesCard = (s) => Boolean(s?.steps?.some((x) => x.do === 'deleteCard'));
 
 const dirOf = (dataDir, n) => path.join(dataDir, 'repro', String(n));
 const readJson = (f) => {
@@ -68,6 +77,7 @@ JSON: {"steps": [...], "check": {...}}. Кода писать нельзя, то
 
 Шаги, поле "do":
 - signIn {account}: сразу оказаться вошедшим, без формы входа. Может стоять первым, после него нужен goto. Если проблема в самом входе, заполняй форму: текст "QA_…_EMAIL" и "QA_…_PASSWORD" программа заменит настоящими значениями
+- deleteCard {account, word, translation}: удалить из аккаунта карточку, которую оставил прошлый прогон. word изучаемое слово, translation перевод, оба ровно как на карточке. Стоит самым первым, до signIn. Карточки нет, значит, шаг просто проходит. Карточки из колод и те, что были в аккаунте до прогона, удалить нельзя
 - goto {url}; reload; back; newTab {url}; closeTab
 - click, dblclick, hover, scrollTo {on}; fill {on, text}; type {on, text} печатает по букве; select {on, value}; press {key}
 - waitFor {on, state: "visible"|"hidden", timeout}; wait {ms}, не больше 30000
@@ -97,20 +107,28 @@ function describeReplay(r) {
     passed: 'все шаги прошли, проверка выполнилась: либо она проверяет не то, либо баг не повторился',
     broken: `шаг ${r.step ?? '?'} не получился`,
     invalid: 'сценарий не принят, он не запускался',
+    leftover: 'первый проход показал проблему, а следующий нет, потому что первый оставил в аккаунте свою карточку. Удаляй её шагом deleteCard в начале сценария',
   }[r.outcome] ?? r.outcome;
-  return [`Итог: ${what}.`, r.actual ? `Увидели: ${r.actual}` : null, r.error ? `Ошибка: ${r.error}` : null, r.url ? `Страница в конце: ${r.url}` : null, r.errors?.length ? `Ошибки в консоли и сети: ${r.errors.join(' | ')}` : null]
+  const cards = r.cards
+    ? `Карточек в аккаунте: до шагов ${r.cards.before}, после ${r.cards.after}. За этот проход ${r.cards.added.length ? `появились: ${r.cards.added.slice(0, 10).map((c) => `«${c}»`).join(', ')}` : 'новых карточек не появилось'}.`
+    : null;
+  return [`Итог: ${what}.`, r.actual ? `Увидели: ${r.actual}` : null, cards, r.error ? `Ошибка: ${r.error}` : null, r.url ? `Страница в конце: ${r.url}` : null, r.errors?.length ? `Ошибки в консоли и сети: ${r.errors.join(' | ')}` : null]
     .filter(Boolean)
     .join('\n');
 }
 
-export function buildWriterPrompt({ issue, title, finding, persona, report, rel, dir, scenario = null, last = null, repair = false, tries = [], final = false }) {
+export function buildWriterPrompt({ issue, title, finding, persona, report, rel, dir, scenario = null, last = null, repair = false, tries = [], final = false, leftovers = [] }) {
   const steps = (report?.steps ?? []).map((s) => `${s.n}. ${s.action} → ${s.result}`).join('\n');
   const account =
     persona.account === 'guest'
       ? 'Аккаунта нет, браузер чистый, приложение встречает как нового гостя.'
       : persona.account === 'fresh'
         ? 'Перед каждым запуском заводится новый пустой аккаунт. Вход: шаг signIn с account "QA_FRESH".'
-        : `Аккаунт живой, в нём карточки от прошлых прогонов. Вход: шаг signIn с account ${(ACCOUNTS[persona.account] ?? []).map((k) => `"QA_${k}"`).join(' или ')}. Каждый запуск оставляет в аккаунте свои следы, например сохранённую карточку. Числа сравнивай со значением, запомненным через remember, а не с числом из отчёта.`;
+        : `Аккаунт живой, в нём карточки от прошлых прогонов. Вход: шаг signIn с account ${accountsOf(persona).map((k) => `"${k}"`).join(' или ')}. Каждый запуск оставляет в аккаунте свои следы, например сохранённую карточку. Числа сравнивай со значением, запомненным через remember, а не с числом из отчёта.${leftovers.length ? ` После того прогона в аккаунте остались карточки: ${leftovers.slice(0, 20).map((c) => `${c.account} «${c.word}» → «${c.translation}»`).join(', ')}. Если проблема в том, что такая карточка появляется, она уже лежит в аккаунте и второй раз не появится: удали её шагом deleteCard.` : ''}`;
+  // What an earlier run left on the screen looks just like the bug.
+  const living = accountsOf(persona).length && persona.account !== 'fresh';
+  const fresh = living ? ' Проблема должна появиться за этот проход. Если её след остался от прошлого прогона, например лишняя карточка уже была в аккаунте до шагов, это не повтор: сверь числа до и после.' : '';
+  const changed = living ? ' Если повторить мешает след прошлого прогона и deleteCard его не уберёт, ответь {"accountChanged": true, "why": "что мешает"}.' : '';
   return `Тестировщик нашёл проблему в приложении MemDecks. Напиши короткий сценарий, который приводит к этой же проблеме в чистом браузере без участия человека. Программа проиграет его сейчас, чтобы убедиться, что проблема повторяется, и ещё раз после исправления.
 
 # Проблема (задача #${issue}${title ? `: ${title}` : ''})
@@ -150,14 +168,14 @@ ${describeReplay(last)}
 Экран в конце: ${dir}/last.png, дерево страницы: ${dir}/last.yml. Посмотри на них.
 
 ${tries.length > 1 ? `Прошлые попытки по порядку:\n${tries.map((t, i) => `${i + 1}. ${t}`).join('\n')}\n\n` : ''}${final
-    ? `Попытки кончились, новый сценарий уже не запустится. Реши по последнему экрану: {"accept": true}, если проверка не выполнилась из-за этой самой проблемы; {"notReproduced": true}, если приложение на этом месте ведёт себя правильно; {"scriptable": false}, если до места не добраться. У любого ответа поле "why".`
+    ? `Попытки кончились, новый сценарий уже не запустится. Реши по последнему экрану: {"accept": true}, если проверка не выполнилась из-за этой самой проблемы; {"notReproduced": true}, если приложение на этом месте ведёт себя правильно; {"scriptable": false}, если до места не добраться.${changed}${fresh} У любого ответа поле "why".`
     : repair
     ? 'Раньше этот сценарий работал, потом интерфейс поменялся. Исправь только шаги и адреса элементов. Смысл "check" менять нельзя: он проверяет ту же проблему. Если нужного места в приложении больше нет, ответь {"scriptable": false, "why": "…"}.'
     : last?.outcome === 'failed'
-      ? 'Сверь экран с описанием проблемы. Если видна та же проблема, ответь только {"accept": true, "why": "что видно на экране"}, без шагов. Если проверка не выполнилась по другой причине, дай исправленный сценарий.'
+      ? 'Сверь экран с описанием проблемы. Если видна та же проблема, ответь только {"accept": true, "why": "что видно на экране"}, без шагов. Если проверка не выполнилась по другой причине, дай исправленный сценарий.' + fresh + changed
       : last?.outcome === 'passed'
-        ? 'Если проверка смотрела не туда или не хватило шагов, дай исправленный сценарий. Если всё сделано как у тестировщика, а проблемы на экране нет, ответь {"notReproduced": true, "why": "…"}.'
-        : 'Дай исправленный сценарий. Если по экрану видно, что приложение на этом месте уже ведёт себя правильно и прийти к проблеме больше нельзя, ответь {"notReproduced": true, "why": "…"}.'}
+        ? 'Если проверка смотрела не туда или не хватило шагов, дай исправленный сценарий. Если всё сделано как у тестировщика, а проблемы на экране нет, ответь {"notReproduced": true, "why": "…"}.' + changed
+        : 'Дай исправленный сценарий. Если по экрану видно, что приложение на этом месте уже ведёт себя правильно и прийти к проблеме больше нельзя, ответь {"notReproduced": true, "why": "…"}.' + changed}
 ` : ''}
 # Ответ
 
@@ -204,7 +222,7 @@ async function askWriter(ctx, { dataDir, round }) {
  * Writes and proves the scenario of one issue. `play(scenario, outDir)` runs it
  * once and returns the outcome of playScenario.
  */
-export async function buildRepro({ dataDir, issue, title, finding, persona, report, rel, build, baseUrl, play, ask = askWriter, log = () => {} }) {
+export async function buildRepro({ dataDir, issue, title, finding, persona, report, rel, build, baseUrl, play, leftovers = [], ask = askWriter, log = () => {} }) {
   const dir = dirOf(dataDir, issue);
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, 'steps.md'), buildSteps(path.join(dataDir, rel, 'stream.jsonl')));
@@ -219,7 +237,7 @@ export async function buildRepro({ dataDir, issue, title, finding, persona, repo
     at: new Date().toISOString(),
     checks: [],
   };
-  const base = { issue, title, finding, persona, report, rel, dir: `repro/${issue}` };
+  const base = { issue, title, finding, persona, report, rel, dir: `repro/${issue}`, leftovers };
   const done = (status, extra = {}) => {
     Object.assign(state, { status }, extra);
     save(dataDir, state);
@@ -234,6 +252,7 @@ export async function buildRepro({ dataDir, issue, title, finding, persona, repo
     if (a.error) return done('broken', { why: `модель не ответила: ${a.error}` });
     if (a.scriptable === false) return done('not-scriptable', { why: a.why ?? '' });
     if (a.notReproduced && last) return done('not-reproduced', { why: a.why ?? '' });
+    if (a.accountChanged && last) return done('account-changed', { why: a.why ?? '' });
     // The same scenario sent back after it showed the bug is a yes in other words.
     const same = last?.outcome === 'failed' && a.steps && JSON.stringify([a.steps, a.check]) === JSON.stringify([scenario.steps, scenario.check]);
     if (a.accept || same) {
@@ -246,11 +265,18 @@ export async function buildRepro({ dataDir, issue, title, finding, persona, repo
         if (r.outcome === 'failed') failed += 1;
         else if (r.outcome !== 'passed') return done('broken', { why: `при повторе: ${r.error ?? r.outcome}` });
       }
+      // The first play left a card and the next ones had nothing to add. Calling that
+      // a flaky bug would later pass for a fix.
+      if (failed < total && last.cards?.added.length && !deletesCard(scenario)) {
+        last = { ...last, outcome: 'leftover' };
+        tries.push(`leftover: после первого прохода остались ${last.cards.added.slice(0, 5).join(', ')}`);
+        continue;
+      }
       return done(failed === total ? 'reproduced' : 'flaky', { why: a.why ?? '', repro: { failed, total }, expect: scenario.check.expect, actual: last.actual });
     }
     if (round === MAX_ROUNDS) break;
     scenario = { ...(a.dismiss ? { dismiss: a.dismiss } : {}), steps: a.steps, check: a.check };
-    const bad = validateScenario(scenario, baseUrl);
+    const bad = validateScenario(scenario, baseUrl, accountsOf(persona));
     if (bad.length) last = { outcome: 'invalid', error: bad.join('; ') };
     else {
       writeFileSync(path.join(dir, 'scenario.json'), JSON.stringify(scenario, null, 2));
@@ -260,6 +286,7 @@ export async function buildRepro({ dataDir, issue, title, finding, persona, repo
     }
     tries.push(`${last.outcome}${last.step ? `, шаг ${last.step}` : ''}: ${(last.error ?? last.actual ?? '').slice(0, 160)}`);
   }
+  if (last?.outcome === 'leftover') return done('account-changed', { why: `Первый проход показал проблему, но оставил в аккаунте карточки: ${last.cards.added.slice(0, 5).join(', ')}.` });
   return done(last?.outcome === 'passed' ? 'not-reproduced' : 'broken', { why: last?.error ?? last?.actual ?? 'не получилось за отведённые попытки' });
 }
 
@@ -269,6 +296,7 @@ export function reproSection(state, scenario) {
     reproduced: `**Повтор без ИИ:** баг повторился ${state.repro?.failed} из ${state.repro?.total} раз.`,
     flaky: `**Повтор без ИИ:** баг повторился ${state.repro?.failed} из ${state.repro?.total} раз, он плавающий.`,
     'not-reproduced': `**Повтор без ИИ:** баг не повторился. ${state.why ?? ''}`.trim(),
+    'account-changed': `**Повтор без ИИ:** повторить нельзя, тестовый аккаунт уже изменён прошлым прогоном. Исправлен ли баг, отсюда не видно, проверять надо руками. ${state.why ?? ''}`.trim(),
   }[state.status];
   // What could not be scripted is the runner's business, not the reader's.
   if (!head) return null;
@@ -373,7 +401,7 @@ export async function checkFixes({ dataDir, gh, build, personas, play, baseUrl, 
     let scenario = loadScenario(dataDir, state.issue);
     if (!persona || !scenario) continue;
     const dir = dirOf(dataDir, state.issue);
-    const run = (s, d) => play(s, d, persona);
+    const run = (s, d) => play(s, d, persona, { since: runStart(state.run) });
     let r = await checkOnce({ state, scenario, play: run, dir });
     let rewritten = false;
     if (r.outcome === 'broken' && (await mayAsk())) {
@@ -383,7 +411,7 @@ export async function checkFixes({ dataDir, gh, build, personas, play, baseUrl, 
       );
       // The check stays what it was when it caught the bug; only the way to it may change.
       const next = a.steps ? { ...(a.dismiss ?? scenario.dismiss ? { dismiss: a.dismiss ?? scenario.dismiss } : {}), steps: a.steps, check: { ...scenario.check } } : null;
-      if (next && !validateScenario(next, baseUrl).length) {
+      if (next && !validateScenario(next, baseUrl, accountsOf(persona)).length) {
         const again = await checkOnce({ state, scenario: next, play: run, dir });
         if (again.outcome === 'passed' || again.outcome === 'failed') {
           r = again;

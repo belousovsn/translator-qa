@@ -49,6 +49,53 @@ async function getJson(path, token) {
   return res.json();
 }
 
+/** Cards a person saves one by one. What came with a deck, a lesson or an import is never deleted here. */
+const SAVED_BY_HAND = ['translator', 'pump'];
+/** One card as "learned word → translation", the way the replay names it. */
+export const cardName = (c) => `${c.target_word} → ${c.source_word}`;
+
+/**
+ * The cards of one test account, for a replay. Only a card saved by hand after
+ * `since`, the start of the run that found the bug, can be deleted: it is that
+ * run's own trace, and the account's older history stays.
+ */
+export async function openCards(email, password, since) {
+  const token = (await signIn(email, password)).access_token;
+  const from = Date.parse(since ?? '');
+  const ours = (c) => SAVED_BY_HAND.includes(c.origin) && Date.parse(c.created_at) >= from;
+  const list = async () => {
+    const raw = await getJson('/api/cards', token);
+    return Array.isArray(raw) ? raw : raw.cards ?? [];
+  };
+  return {
+    list,
+    leftovers: async () => (await list()).filter(ours),
+    /** Deletes exact matches and returns how many; throws with `refused` when one of them is not ours. */
+    async remove(word, translation) {
+      const hits = (await list()).filter((c) => c.target_word === word && c.source_word === translation);
+      const foreign = hits.find((c) => !ours(c));
+      if (foreign) throw Object.assign(new Error(`карточка «${cardName(foreign)}» была в аккаунте до прогона или пришла из колоды, удалять её нельзя`), { refused: true });
+      for (const c of hits) {
+        const res = await fetch(`${BASE()}/api/cards/${c.id}`, { method: 'DELETE', headers: { authorization: `Bearer ${token}` } });
+        if (!res.ok && res.status !== 404) throw new Error(`карточка не удалена: ${res.status}`);
+      }
+      return hits.length;
+    },
+  };
+}
+
+/** Cards the persona and earlier replays left since the run, by account key. A failure gives an empty list. */
+export async function leftoverCards(keys, secrets, since) {
+  const out = [];
+  for (const key of keys) {
+    const cards = await openCards(secrets[`QA_${key}_EMAIL`], secrets[`QA_${key}_PASSWORD`], since)
+      .then((a) => a.leftovers())
+      .catch(() => []);
+    out.push(...cards.map((c) => ({ account: `QA_${key}`, word: c.target_word, translation: c.source_word })));
+  }
+  return out;
+}
+
 /**
  * What one account holds before the run: languages, cards, progress, decks and
  * the last change to a card. The sign-in itself moves last_sign_in_at, so the

@@ -32,11 +32,11 @@ import { backfill, historyEntry, lastGoals, readHistory, recordRun } from './lib
 import { pageNames, readBuild, readTrace, visitedUrls, writeErrors } from './lib/evidence.mjs';
 import { describeMissed, reviewMissed } from './lib/missed.mjs';
 import { playScenario } from './lib/replay.mjs';
-import { buildRepro, checkFixes, describeChecks, loadScenario, publishRepro } from './lib/repro.mjs';
+import { buildRepro, checkFixes, describeChecks, loadScenario, publishRepro, runStart } from './lib/repro.mjs';
 import { describeSelfcheck, gradeSelfcheck, pickPlants, plantScript, SELF_GOALS } from './lib/selfcheck.mjs';
 import { sendTelegram, summarize } from './lib/notify.mjs';
 import { ACCOUNTS, isRunnable, loadPersonas, SECRETS_FILE } from './lib/personas.mjs';
-import { createFreshAccount, deleteFreshAccount, describeSnapshot, readSecrets, snapshotAccounts, sweepFreshAccounts } from './lib/accounts.mjs';
+import { createFreshAccount, deleteFreshAccount, describeSnapshot, leftoverCards, readSecrets, snapshotAccounts, sweepFreshAccounts } from './lib/accounts.mjs';
 import { buildPrompt, extractReport } from './lib/prompt.mjs';
 import { listRuns, pendingFindings, prunableRuns, renderSite } from './lib/site.mjs';
 import { mergeFindings, verifyRun } from './lib/verify.mjs';
@@ -102,7 +102,7 @@ async function mayAsk() {
 }
 
 /** Plays one scenario as the persona, with a new account each time when the persona has one. */
-async function play(scenario, outDir, persona) {
+async function play(scenario, outDir, persona, { since = null } = {}) {
   let accounts;
   try {
     accounts = await prepareAccounts(persona, { snapshot: false });
@@ -110,7 +110,7 @@ async function play(scenario, outDir, persona) {
     return { outcome: 'blocked', error: `аккаунт не подготовлен: ${e.message}` };
   }
   try {
-    return await playScenario({ scenario, persona, baseUrl: BASE_URL, secrets: accounts.secretsFile ? readSecrets(accounts.secretsFile) : {}, outDir });
+    return await playScenario({ scenario, persona, baseUrl: BASE_URL, secrets: accounts.secretsFile ? readSecrets(accounts.secretsFile) : {}, outDir, since });
   } catch (e) {
     return { outcome: 'blocked', error: `браузер не запустился: ${e.message.slice(0, 300)}` };
   } finally {
@@ -134,7 +134,10 @@ async function makeRepro({ issue, title, rel, finding: findingId }, personas) {
     setStatus('replaying', { issue });
     const gh = github();
     const name = title ?? (gh.configured ? (await gh.getIssue(issue).catch(() => null))?.title : null);
-    const state = await buildRepro({ dataDir: DATA, issue, title: name, finding, persona, report, rel, build: readBuild(DATA), baseUrl: BASE_URL, play: (s, d) => play(s, d, persona), log });
+    const since = runStart(rel);
+    // A disposable account starts empty, so only the living ones can hold an old trace.
+    const leftovers = persona.account === 'fresh' ? [] : await leftoverCards(ACCOUNTS[persona.account] ?? [], readSecrets(SECRETS_FILE), since);
+    const state = await buildRepro({ dataDir: DATA, issue, title: name, finding, persona, report, rel, build: readBuild(DATA), baseUrl: BASE_URL, play: (s, d) => play(s, d, persona, { since }), leftovers, log });
     if (gh.configured && !flag('quiet')) await publishRepro({ gh, state, scenario: loadScenario(DATA, issue), secrets: secretValues() }).catch((e) => log(`repro #${issue}: issue not updated, ${e.message}`));
     return state;
   } catch (e) {
