@@ -310,11 +310,13 @@ export function isDue(state, { build, now = Date.now() }) {
 }
 
 /** Marks which issues are fixed, by board column and issue state. A reopened issue starts over. */
-export async function refreshFixed({ dataDir, gh, states, now = Date.now() }) {
-  const columns = await fetchColumns(gh).catch(() => new Map());
+export async function refreshFixed({ dataDir, gh, states, now = Date.now(), log = () => {} }) {
+  const columns = await fetchColumns(gh).catch((e) => void log(`replay: board not read, ${e.message}`));
   for (const s of states) {
     const i = await gh.getIssue(s.issue).catch(() => null);
     if (!i) continue;
+    // Without the board an open issue stays what it was: a failed request is not a reopened bug.
+    if (!columns && i.state !== 'closed') continue;
     const dropped = i.state === 'closed' && ['not_planned', 'duplicate'].includes(i.state_reason);
     const fixed = !dropped && (i.state === 'closed' || FIXED_COLUMNS.includes(columns.get(s.issue)));
     const before = JSON.stringify([s.fixedSince, s.verified, s.title]);
@@ -362,7 +364,7 @@ export async function checkFixes({ dataDir, gh, build, personas, play, baseUrl, 
   else {
     const open = usable.filter((s) => !s.verified);
     if (!open.length || !gh?.configured) return [];
-    await refreshFixed({ dataDir, gh, states: open, now });
+    await refreshFixed({ dataDir, gh, states: open, now, log });
     todo = open.filter((s) => isDue(s, { build, now }));
   }
   const out = [];

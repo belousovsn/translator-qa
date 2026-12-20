@@ -6,6 +6,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { MODELS, runClaude } from './claude.mjs';
+import { loadKnowledge } from './knowledge.mjs';
 import { goalCoverage, pageCoverage } from './coverage.mjs';
 import { goalPool } from './goals.mjs';
 
@@ -28,9 +29,9 @@ export function loadMissed(dataDir) {
   }
 }
 
-/** Bugs people filed since the last look; the personas' own issues start with "QA-агент". */
-export function pickMissed(issues, done, since) {
-  const known = new Set(done.map((i) => i.issue));
+/** Bugs people filed since the last look. `own` are the numbers the personas filed: a title may have been edited since. */
+export function pickMissed(issues, done, since, own = []) {
+  const known = new Set([...done.map((i) => i.issue), ...own]);
   return issues.filter(
     (i) =>
       !i.pull_request &&
@@ -99,8 +100,9 @@ export function extractMissed(text) {
 export async function reviewMissed({ dataDir, gh, personas, rules, history, now = Date.now(), ask = runClaude }) {
   if (!gh.configured) return null;
   const state = loadMissed(dataDir);
+  const own = loadKnowledge(dataDir).items.filter((i) => i.issue?.number).map((i) => i.issue.number);
   const since = state.lastAt ?? new Date(now - FIRST_DAYS * 86400_000).toISOString();
-  const issues = pickMissed(await gh.listIssues(`state=all&labels=bug&since=${since}`), state.items, since).slice(0, 20);
+  const issues = pickMissed(await gh.listIssues(`state=all&labels=bug&since=${since}`), state.items, since, own).slice(0, 20);
   const next = { ...state, lastAt: new Date(now).toISOString() };
   if (!issues.length) {
     writeFileSync(FILE(dataDir), JSON.stringify(next, null, 2));

@@ -94,6 +94,15 @@ assert.ok(loadRepro(dir, 1).verified);
 assert.deepEqual(await check(at(GRACE_MS * 99), 'b9', []), [], 'verified once');
 assert.match(describeChecks(r, { repo: 'o/r' }).join('\n'), /исправлено: #1 т1/);
 
+// A board that cannot be read once does not reopen a fixed bug.
+const { graphql } = gh;
+gh.graphql = async () => assert.fail('502');
+const said = [];
+assert.deepEqual(await check(at(GRACE_MS * 99 + 1), 'b9', [], { log: (m) => said.push(m) }), []);
+assert.ok(loadRepro(dir, 1).verified && loadRepro(dir, 1).fixedSince);
+assert.match(said.join(), /board not read/);
+gh.graphql = graphql;
+
 // A release plays the fixed ones again; a returned bug starts over.
 r = await check(at(GRACE_MS * 100), 'c1', [passed, passed], { mode: 'release' });
 assert.match(describeChecks(r, { release: true }).join('\n'), /Повтор исправленных багов: 1 из 1 чисто$/);

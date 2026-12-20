@@ -33,6 +33,7 @@ assert.deepEqual(readTasks(q), []);
 const issue = (number, title, extra = {}) => ({ number, title, created_at: '2026-12-05T00:00:00Z', labels: [{ name: 'bug' }], html_url: `u${number}`, body: '', ...extra });
 const issues = [issue(1, 'Пропал звук'), issue(2, 'QA-агент: x'), issue(3, 'старый', { created_at: '2026-11-01T00:00:00Z' }), issue(4, 'идея', { labels: [{ name: 'UI' }] }), issue(5, 'дубль', { state_reason: 'duplicate' })];
 assert.deepEqual(pickMissed(issues, [], '2026-12-01').map((i) => i.number), [1]);
+assert.deepEqual(pickMissed(issues, [], '2026-12-01', [1]), [], 'filed by a persona, title edited');
 const gh = { configured: true, listIssues: async () => issues };
 const data = path.join(dir, 'data');
 mkdirSync(data);
