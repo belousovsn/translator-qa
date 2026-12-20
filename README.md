@@ -21,6 +21,7 @@ authenticated journeys, asynchronous/mocked backend behaviour, and API contract 
 | Post-sign-in content load | `tests/unauth/sign_in_content_load.spec.ts` | Decks, the Translator's Packs sheet and the collection render immediately after signing in; backend responses mocked | Yes |
 | Translation | `tests/translation/translate_english_word.spec.ts` | English-word translation flow and panel behaviour (Armenian + Greek), including per-meaning synonyms, examples and form filters | Mixed |
 | Translation direction | `tests/translation/language_selector.spec.ts` | Swap button reverses the From/To direction | No |
+| Search at start-up | `tests/translation/search_during_profile_read.spec.ts` | A search pressed while the account's languages are still being read finishes in the account's pair; session, profile and translations mocked | No |
 | Onboarding | `tests/onboarding/onboarding_*.spec.ts` | Activation milestone hooks and the first-run `lesson -> game -> lesson` path | Mixed |
 | Phrase Builder lesson | `tests/onboarding/phrase_lesson.spec.ts` | The lesson game as a registered game: language gating, no card gate, and invite-flow precedence | No |
 | First-run welcome | `tests/onboarding/welcome_language_picker.spec.ts` | The concept screen and study-language picker shown to brand-new guests, and that returning users skip both | No |
