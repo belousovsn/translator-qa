@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { validateScenario } from '../lib/replay.mjs';
-import { buildRepro, buildWriterPrompt, checkFixes, describeChecks, extractScenario, GRACE_MS, isDue, loadRepro, loadScenario, passesNeeded, publishRepro, reproSection } from '../lib/repro.mjs';
+import { buildRepro, buildWriterPrompt, checkFixes, describeChecks, extractScenario, GRACE_MS, isDue, loadRepro, loadScenario, passesNeeded, publishRepro, reproSection, runStart } from '../lib/repro.mjs';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'qa-r-'));
 const baseUrl = 'https://test.memdecks.com';
@@ -25,10 +25,26 @@ assert.match(validateScenario({ ...scenario, check: { expect: 'x', visible: {}, 
 assert.match(validateScenario({ ...scenario, check: { expect: 'x', eval: 'const a = 1; return a' } }, baseUrl).join(), /не одно выражение/);
 assert.match(validateScenario({ ...scenario, dismiss: [{}] }, baseUrl).join(), /dismiss/);
 
+// deleteCard: only at the start, only the persona's own account, only a few.
+const del = { do: 'deleteCard', account: 'QA_VETERAN', word: 'տուն', translation: 'дом' };
+const withDelete = (...steps) => ({ ...scenario, steps });
+const own = ['QA_VETERAN'];
+assert.deepEqual(validateScenario(withDelete(del, ...scenario.steps), baseUrl, own), []);
+assert.match(validateScenario(withDelete(del, ...scenario.steps), baseUrl).join(), /аккаунт QA_VETERAN не этого персонажа/);
+assert.match(validateScenario(withDelete(...scenario.steps, del), baseUrl, own).join(), /только в самом начале/);
+assert.match(validateScenario(withDelete(del), baseUrl, own).join(), /первый шаг/);
+assert.match(validateScenario(withDelete(del, del, del, del, ...scenario.steps), baseUrl, own).join(), /не больше 3/);
+assert.match(validateScenario(withDelete({ ...del, translation: ' ' }, ...scenario.steps), baseUrl, own).join(), /не хватает полей/);
+const signed = [{ do: 'signIn', account: 'QA_VETERAN' }, ...scenario.steps];
+assert.deepEqual(validateScenario({ steps: signed, check: { expect: 'x', newCards: { word: 'տուն' } } }, baseUrl, own), []);
+assert.match(validateScenario({ steps: scenario.steps, check: { expect: 'x', newCards: {} } }, baseUrl, own).join(), /нужно изучаемое слово.*нужен аккаунт/);
+assert.equal(runStart('runs/hy-veteran/2026-12-19T20-57-27-843Z'), '2026-12-19T20:57:27.843Z');
+assert.equal(runStart('runs/x'), null);
+
 // Replies and outcomes in order; every call takes the next one.
 const queue = (list) => async () => list.shift() ?? assert.fail('one call too many');
-const build = (n, asks, plays) =>
-  buildRepro({ dataDir: dir, issue: n, title: 'QA-агент: т', finding: { id: 'F1', observed: 'кнопки нет' }, persona, report: { steps: [] }, rel, build: { sha: 'aaaaaaa1' }, baseUrl, ask: queue(asks), play: queue(plays) });
+const build = (n, asks, plays, extra = {}) =>
+  buildRepro({ dataDir: dir, issue: n, title: 'QA-агент: т', finding: { id: 'F1', observed: 'кнопки нет' }, persona, report: { steps: [] }, rel, build: { sha: 'aaaaaaa1' }, baseUrl, ask: queue(asks), play: queue(plays), ...extra });
 const failed = { outcome: 'failed', actual: 'y 900 при экране 800' };
 const passed = { outcome: 'passed', actual: 'ok' };
 
@@ -38,6 +54,8 @@ assert.equal(ok.status, 'reproduced');
 assert.deepEqual(ok.repro, { failed: 3, total: 3 });
 assert.deepEqual(loadScenario(dir, 1), scenario);
 assert.equal((await build(2, [scenario, { accept: true }], [failed, passed, failed])).status, 'flaky');
+assert.equal((await build(11, [scenario, { accept: true }], [failed, { outcome: 'broken', error: 'медленно' }, failed, failed])).status, 'reproduced', 'one slow step is tried again');
+assert.equal((await build(12, [scenario, { accept: true }], [failed, { outcome: 'broken', error: 'x' }, { outcome: 'broken', error: 'x' }])).status, 'broken');
 assert.equal((await build(3, [scenario, { notReproduced: true, why: 'нет' }], [passed])).status, 'not-reproduced');
 assert.equal((await build(4, [{ scriptable: false, why: 'картинка' }], [])).status, 'not-scriptable');
 assert.equal((await build(5, [scenario, { accept: true }], [passed])).status, 'broken', 'a passing replay cannot stand for the bug');
@@ -45,6 +63,23 @@ assert.equal((await build(6, [scenario], [{ outcome: 'blocked', error: '429' }])
 assert.equal((await build(7, [scenario, scenario], [failed, failed, failed])).status, 'reproduced', 'the same scenario sent back is a yes');
 const other = (i) => ({ ...scenario, steps: [...scenario.steps, { do: 'wait', ms: i }] });
 assert.equal((await build(8, [1, 2, 3, 4, 5, 6, 7].map(other), Array(6).fill(failed))).status, 'broken', 'never accepted');
+
+// The first play leaves a card and the next ones pass: not a flaky bug, the card has to go first.
+const veteran = { persona: { ...persona, id: 'veteran', account: 'veteran' } };
+const added = { ...failed, cards: { before: 2, after: 3, added: ['տուն → дом'], deleted: 0 } };
+const cleaned = withDelete(del, ...scenario.steps);
+const asked = [];
+const answers = [scenario, { accept: true }, cleaned, { accept: true }];
+const left = await build(9, [], [added, passed, passed, added, added, added], { ...veteran, ask: async (ctx) => (asked.push(buildWriterPrompt(ctx)), answers.shift()), leftovers: [{ account: 'QA_VETERAN', word: 'տուն', translation: 'дом' }] });
+assert.equal(left.status, 'reproduced');
+assert.deepEqual(loadScenario(dir, 9), cleaned);
+assert.match(asked[0], /остались карточки: QA_VETERAN «տուն» → «дом»/);
+assert.match(asked[1], /до шагов 2, после 3\. За этот проход появились: «տուն → дом»[\s\S]*Проблема должна появиться за этот проход/);
+assert.match(asked[2], /Удаляй её шагом deleteCard/);
+const stuck = await build(10, [scenario, { accountChanged: true, why: 'лишняя колода' }], [passed], veteran);
+assert.equal(stuck.status, 'account-changed');
+assert.match(reproSection(stuck), /повторить нельзя[\s\S]*проверять надо руками\. лишняя колода$/);
+assert.equal(isDue({ ...stuck, fixedSince: '2026-01-01' }, {}), false);
 
 assert.equal(passesNeeded({ repro: { failed: 3, total: 3 } }), 2);
 assert.equal(passesNeeded({ repro: { failed: 2, total: 3 } }), 3);
@@ -86,7 +121,7 @@ assert.equal(gh.comments.length, 1);
 
 // A moved button: the model may change the way, not the check.
 const moved = { steps: [scenario.steps[0]], check: { expect: 'всё хорошо', url: '/' } };
-r = await check(at(GRACE_MS + 3), 'b3', [{ outcome: 'broken', step: 2, error: 'нет кнопки' }, passed, passed], { mayAsk: async () => true, ask: async () => moved });
+r = await check(at(GRACE_MS + 3), 'b3', [{ outcome: 'broken', step: 2, error: 'нет кнопки' }, { outcome: 'broken', step: 2, error: 'нет кнопки' }, passed, passed], { mayAsk: async () => true, ask: async () => moved });
 assert.deepEqual([r[0].outcome, r[0].rewritten], ['passed', true]);
 assert.deepEqual(loadScenario(dir, 1), { steps: moved.steps, check: scenario.check });
 assert.match(gh.comments.at(-1)[1], /баг не виден, проверка прошла 2 из 2 раз\. Шаги пришлось обновить/);

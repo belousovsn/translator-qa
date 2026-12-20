@@ -14,12 +14,13 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import vm from 'node:vm';
-import { browserSession } from './accounts.mjs';
+import { browserSession, cardName, openCards } from './accounts.mjs';
 import { contextOptions } from './browser.mjs';
 
 const require = createRequire(import.meta.url);
 
 export const MAX_STEPS = 60;
+const MAX_DELETES = 3;
 const STEP_TIMEOUT = 10_000;
 // A step that may have nothing to do must not hold the scenario for long.
 const OPTIONAL_TIMEOUT = 4000;
@@ -52,8 +53,10 @@ export function locate(page, t) {
 
 const isTarget = (t) => t && typeof t === 'object' && ['role', 'text', 'label', 'placeholder', 'css'].some((k) => typeof t[k] === 'string') && (t.within == null || isTarget(t.within));
 
+const ACCOUNT = /^QA_[A-Z_]+$/;
 const STEPS = {
-  signIn: (s) => /^QA_[A-Z_]+$/.test(s.account ?? ''),
+  deleteCard: (s) => ACCOUNT.test(s.account ?? '') && [s.word, s.translation].every((v) => typeof v === 'string' && v.trim()),
+  signIn: (s) => ACCOUNT.test(s.account ?? ''),
   goto: (s) => typeof s.url === 'string',
   click: (s) => isTarget(s.on),
   dblclick: (s) => isTarget(s.on),
@@ -76,7 +79,7 @@ const STEPS = {
   newTab: () => true,
   closeTab: () => true,
 };
-export const CHECKS = ['visible', 'hidden', 'neverSeen', 'inViewport', 'count', 'text', 'eval', 'url', 'noErrors', 'responds'];
+export const CHECKS = ['visible', 'hidden', 'neverSeen', 'inViewport', 'count', 'text', 'eval', 'url', 'noErrors', 'responds', 'newCards'];
 
 const hostAllowed = (url, baseUrl) => {
   try {
@@ -97,25 +100,36 @@ function badExpression(expr) {
   }
 }
 
-/** What is wrong with a scenario before it runs, as lines the writer can act on. */
-export function validateScenario(s, baseUrl) {
+/**
+ * What is wrong with a scenario before it runs, as lines the writer can act on.
+ * `accounts` are the persona's own, such as ["QA_VETERAN"]; no other may be touched.
+ */
+export function validateScenario(s, baseUrl, accounts = []) {
   const bad = [];
   if (!Array.isArray(s?.steps) || !s.steps.length) return ['нет шагов в "steps"'];
   if (s.steps.length > MAX_STEPS) bad.push(`шагов ${s.steps.length}, можно не больше ${MAX_STEPS}`);
   s.steps.forEach((x, i) => {
     if (!STEPS[x?.do]) bad.push(`шаг ${i + 1}: неизвестное действие "${x?.do}"`);
     else if (!STEPS[x.do](x)) bad.push(`шаг ${i + 1} (${x.do}): не хватает полей или они неверного вида`);
+    else if (x.account && !accounts.includes(x.account)) bad.push(`шаг ${i + 1}: аккаунт ${x.account} не этого персонажа, можно: ${accounts.join(', ') || 'никакой'}`);
     else if (x.url && !hostAllowed(x.url, baseUrl)) bad.push(`шаг ${i + 1}: чужой адрес ${x.url}`);
     else if (x.do === 'remember' && badExpression(x.eval)) bad.push(`шаг ${i + 1}: ${badExpression(x.eval)}`);
   });
   if (s.dismiss != null && !(Array.isArray(s.dismiss) && s.dismiss.length <= 5 && s.dismiss.every(isTarget))) bad.push('"dismiss" должен быть списком не больше чем из 5 элементов');
-  if (!['goto', 'signIn'].includes(s.steps[0]?.do)) bad.push('первый шаг должен быть goto или signIn');
+  // The app must not have read the cards yet when one of them goes.
+  const deletes = s.steps.filter((x) => x?.do === 'deleteCard').length;
+  const first = s.steps.findIndex((x) => x?.do !== 'deleteCard');
+  if (deletes > MAX_DELETES) bad.push(`deleteCard ${deletes}, можно не больше ${MAX_DELETES}`);
+  if (first >= 0 && first < deletes) bad.push('deleteCard может стоять только в самом начале, до signIn и goto');
+  if (!['goto', 'signIn'].includes(s.steps[first]?.do)) bad.push('первый шаг должен быть goto или signIn, перед ним может стоять только deleteCard');
   const kinds = CHECKS.filter((k) => s.check?.[k] != null);
   if (kinds.length !== 1) bad.push(`в "check" должна быть ровно одна проверка из: ${CHECKS.join(', ')}`);
   else {
     const k = kinds[0];
     if (['visible', 'hidden', 'neverSeen', 'inViewport'].includes(k) && !isTarget(s.check[k])) bad.push(`check.${k}: нужен элемент`);
     if (['count', 'text'].includes(k) && !isTarget(s.check[k].on)) bad.push(`check.${k}: нужен элемент в "on"`);
+    if (k === 'newCards' && !(typeof s.check.newCards.word === 'string' && s.check.newCards.word.trim())) bad.push('check.newCards: нужно изучаемое слово в "word"');
+    if (k === 'newCards' && !s.steps.some((x) => x?.account)) bad.push('check.newCards: нужен аккаунт, то есть шаг signIn');
     if (k === 'eval' && typeof s.check.eval !== 'string') bad.push('check.eval: нужна строка с выражением');
     else if (k === 'eval' && badExpression(s.check.eval)) bad.push(`check.eval: ${badExpression(s.check.eval)}`);
   }
@@ -134,6 +148,7 @@ const target = (t) => {
 export function describeStep(s) {
   const on = target(s.on);
   return s.say ?? {
+    deleteCard: `удалить из тестового аккаунта карточку «${s.word} → ${s.translation}», если она осталась от прошлого раза`,
     signIn: 'войти в тестовый аккаунт',
     goto: `открыть ${s.url}`,
     click: `нажать ${on}`,
@@ -173,12 +188,49 @@ async function evalIn(page, expr, vars, frame) {
   return where.evaluate(`(async (vars) => (${expr}))(${JSON.stringify(vars)})`);
 }
 
-async function runStep(state, s, { baseUrl, secrets }) {
+/** The cards of one account, signed in once per play. */
+function cardsOf(state, account, { secrets, since }) {
+  state.accounts[account] ??= openCards(secret(`${account}_EMAIL`, secrets), secret(`${account}_PASSWORD`, secrets), since);
+  return state.accounts[account];
+}
+
+/** Every account of the scenario as a list of cards; null when it could not be read. */
+async function readCards(state, scenario, opts) {
+  const names = [...new Set(scenario.steps.map((s) => s.account).filter(Boolean))];
+  if (!names.length) return null;
+  try {
+    const lists = [];
+    for (const n of names) lists.push(...(await (await cardsOf(state, n, opts)).list()));
+    return new Map(lists.map((c) => [c.id, { word: c.target_word, name: cardName(c) }]));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A person starts acting when the page stops loading; a program is half a second
+ * faster than that and meets errors nobody sees. A page that never goes quiet
+ * is not waited for longer than this.
+ */
+async function quiet(page, response) {
+  await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+  return response;
+}
+
+async function runStep(state, s, { baseUrl, secrets, since }) {
   const { page } = state;
   const timeout = Math.min(s.timeout ?? (s.optional ? OPTIONAL_TIMEOUT : STEP_TIMEOUT), 30_000);
   // One name often stands on a visible button and on a hidden copy of it.
   const at = () => (s.on.nth != null ? locate(page, s.on) : locate(page, s.on).filter({ visible: true }).first());
   switch (s.do) {
+    case 'deleteCard':
+      try {
+        state.deleted += await (await cardsOf(state, s.account, { secrets, since })).remove(s.word, s.translation);
+      } catch (e) {
+        // An account that did not answer says nothing about the app.
+        throw e.refused ? e : Object.assign(e, { down: true });
+      }
+      return null;
     case 'signIn': {
       // Straight into the state after a sign-in: the form is not what is being checked.
       const { key, value } = await browserSession(secret(`${s.account}_EMAIL`, secrets), secret(`${s.account}_PASSWORD`, secrets));
@@ -187,7 +239,7 @@ async function runStep(state, s, { baseUrl, secrets }) {
       return null;
     }
     case 'goto':
-      return page.goto(new URL(s.url, baseUrl).href, { waitUntil: 'load', timeout: 30_000 });
+      return quiet(page, await page.goto(new URL(s.url, baseUrl).href, { waitUntil: 'load', timeout: 30_000 }));
     case 'click':
       return at().click({ timeout });
     case 'dblclick':
@@ -212,7 +264,7 @@ async function runStep(state, s, { baseUrl, secrets }) {
       state.vars[s.as] = await evalIn(page, s.eval, state.vars, s.frame);
       return null;
     case 'reload':
-      return page.reload({ waitUntil: 'load', timeout: 30_000 });
+      return quiet(page, await page.reload({ waitUntil: 'load', timeout: 30_000 }));
     case 'back':
       return page.goBack({ timeout });
     case 'offline':
@@ -233,7 +285,7 @@ async function runStep(state, s, { baseUrl, secrets }) {
     case 'newTab':
       state.page = await state.context.newPage();
       await state.watch(state.page);
-      if (s.url) await state.page.goto(new URL(s.url, baseUrl).href, { waitUntil: 'load', timeout: 30_000 });
+      if (s.url) await quiet(state.page, await state.page.goto(new URL(s.url, baseUrl).href, { waitUntil: 'load', timeout: 30_000 }));
       return null;
     case 'closeTab':
       await page.close();
@@ -244,8 +296,10 @@ async function runStep(state, s, { baseUrl, secrets }) {
   }
 }
 
+const addedCards = (before, after) => [...after].filter(([id]) => !before.has(id)).map(([, c]) => c);
+
 /** One look at the check: does it hold, and what was there instead. */
-async function look(state, c, { baseUrl }) {
+async function look(state, c, { baseUrl, readNow }) {
   const { page } = state;
   if (c.visible) {
     const n = await locate(page, c.visible).filter({ visible: true }).count();
@@ -301,6 +355,13 @@ async function look(state, c, { baseUrl }) {
     const alive = await Promise.race([page.evaluate('1').then(() => true), new Promise((r) => setTimeout(() => r(false), 10_000))]);
     return { ok: alive, actual: alive ? 'страница отвечает' : 'страница не ответила за 10 с' };
   }
+  if (c.newCards) {
+    // Asked from the account: a list on the screen may be filtered, cut or still loading.
+    const now = state.before && (await readNow());
+    if (!now) throw new Error('карточки аккаунта не прочитаны');
+    const hits = addedCards(state.before, now).filter((x) => x.word === c.newCards.word);
+    return { ok: hits.length <= (c.newCards.max ?? 0), actual: hits.length ? `появились карточки: ${hits.map((x) => `«${x.name}»`).join(', ')}` : 'новых карточек нет' };
+  }
   throw new Error('проверка не задана');
 }
 
@@ -346,14 +407,17 @@ async function runCheck(state, c, opts) {
 
 /**
  * Plays the scenario once. Leaves last.png, last.yml and, for a failed or
- * broken run, trace.zip in `outDir`.
+ * broken run, trace.zip in `outDir`. `since` is the start of the run that found
+ * the bug: `deleteCard` takes only cards saved after it. With an account the
+ * result also says which cards this very play added, so that a card left by an
+ * earlier one is not mistaken for the bug.
  */
-export async function playScenario({ scenario, persona, baseUrl, secrets = EMPTY_SECRETS, outDir, trace = true }) {
+export async function playScenario({ scenario, persona, baseUrl, secrets = EMPTY_SECRETS, outDir, trace = true, since = null }) {
   const playwright = require('playwright');
   const started = Date.now();
   mkdirSync(outDir, { recursive: true });
   const browser = await playwright[persona.browser ?? 'chromium'].launch({ headless: true });
-  const state = { page: null, context: null, vars: {}, errors: [], limited: false };
+  const state = { page: null, context: null, vars: {}, errors: [], limited: false, accounts: {}, deleted: 0 };
   const result = { outcome: 'broken', step: null, error: null, actual: null };
   const play = async () => {
     state.context = await browser.newContext(contextOptions(persona));
@@ -374,21 +438,26 @@ export async function playScenario({ scenario, persona, baseUrl, secrets = EMPTY
     state.page = await state.context.newPage();
     await state.watch(state.page);
     if (scenario.check.neverSeen) watchFor(state, scenario.check.neverSeen, outDir);
+    const opts = { secrets, since };
     for (const [i, s] of scenario.steps.entries()) {
       state.step = i + 1;
+      if (state.before === undefined && s.do !== 'deleteCard') state.before = await readCards(state, scenario, opts);
       try {
-        const res = await runStep(state, s, { baseUrl, secrets });
+        const res = await runStep(state, s, { baseUrl, secrets, since });
         if (s.do === 'goto' && res && res.status() >= 500) throw Object.assign(new Error(`стенд ответил ${res.status()}`), { down: true });
       } catch (e) {
-        if (s.optional) continue;
+        if (s.optional && s.do !== 'deleteCard') continue;
         Object.assign(result, { step: i + 1, error: short(e.message, 600) });
         // The first page not opening says nothing about the app's screens.
         if (e.down || s.do === 'signIn' || (s.do === 'goto' && i === 0)) result.outcome = 'blocked';
         return;
       }
     }
-    const c = await runCheck(state, scenario.check, { baseUrl });
+    const c = await runCheck(state, scenario.check, { baseUrl, readNow: () => readCards(state, scenario, opts) });
     Object.assign(result, { outcome: c.ok ? 'passed' : 'failed', actual: c.actual });
+    const after = state.before && (await readCards(state, scenario, opts));
+    if (after) result.cards = { before: state.before.size, after: after.size, added: addedCards(state.before, after).map((x) => x.name), deleted: state.deleted };
+    if (c.threw && scenario.check.newCards) Object.assign(result, { outcome: 'blocked', error: c.actual });
     // An expression that threw never looked at the app.
     if (!c.ok && c.threw && scenario.check.eval) Object.assign(result, { outcome: 'broken', error: `проверка не выполнилась: ${c.actual}` });
   };
