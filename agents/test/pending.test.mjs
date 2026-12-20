@@ -32,7 +32,12 @@ const pending = pendingFindings(dir, [persona]);
 assert.deepEqual(pending.map((p) => p.finding.observed), ['разборщик пропустил', 'обрезано название']);
 
 // The run with the undecided finding survives pruning; the decided old one goes.
-assert.deepEqual(prunableRuns(dir, persona.id).map((r) => r.rel), [old]);
+// So does the one an open issue links to, until the issue is closed.
+assert.deepEqual(prunableRuns(dir, persona.id).map((r) => r.rel), []);
+const closed = loadKnowledge(dir);
+closed.items[0].issue.state = 'closed';
+assert.deepEqual(prunableRuns(dir, persona.id, closed).map((r) => r.rel), [old]);
+saveKnowledge(dir, closed);
 
 renderSite(dir, [persona]);
 const html = readFileSync(path.join(dir, 'index.html'), 'utf8');

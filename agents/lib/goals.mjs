@@ -28,11 +28,13 @@ export function goalPool(body) {
 }
 
 /**
- * Picks the goals of one run: every "(всегда)" goal plus others by the seed,
- * up to `persona.goals` (default 3), in the order of the pool. Returns the
- * persona body with the list replaced by the picked goals.
+ * Picks the goals of one run: every "(всегда)" goal plus others, up to
+ * `persona.goals` (default 3), in the order of the pool. The others go by
+ * `last` (goal text → last visit): never visited first, then the oldest; the
+ * seed settles ties. Without `last` the seed alone decides. Returns the persona
+ * body with the list replaced by the picked goals.
  */
-export function pickGoals(persona, seed) {
+export function pickGoals(persona, seed, last = new Map()) {
   const pool = goalPool(persona.body);
   if (!pool) return { body: persona.body, goals: [] };
   const want = Number(persona.goals ?? 3);
@@ -44,6 +46,7 @@ export function pickGoals(persona, seed) {
       const j = Math.floor(next() * (i + 1));
       [optional[i], optional[j]] = [optional[j], optional[i]];
     }
+    optional.sort((a, b) => (last.get(a.text) ?? '').localeCompare(last.get(b.text) ?? ''));
     const always = picked.filter((g) => g.always);
     picked = [...always, ...optional.slice(0, Math.max(0, want - always.length))].sort((a, b) => a.i - b.i);
   }

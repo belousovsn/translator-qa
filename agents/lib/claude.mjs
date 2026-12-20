@@ -7,6 +7,9 @@ export const MODELS = {
   verify: process.env.QA_AGENTS_VERIFY_MODEL ?? 'claude-opus-5-5',
   planner: process.env.QA_AGENTS_PLANNER_MODEL ?? 'claude-opus-5-5',
   triage: process.env.QA_AGENTS_TRIAGE_MODEL ?? 'claude-opus-5-5',
+  repro: process.env.QA_AGENTS_REPRO_MODEL ?? 'claude-sonnet-5-5',
+  grade: process.env.QA_AGENTS_GRADE_MODEL ?? 'claude-sonnet-5-5',
+  missed: process.env.QA_AGENTS_MISSED_MODEL ?? 'claude-opus-5-5',
 };
 
 const CLAUDE = process.env.CLAUDE_BIN ?? 'claude';

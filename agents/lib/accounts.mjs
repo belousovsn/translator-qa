@@ -37,6 +37,12 @@ async function signIn(email, password) {
   return body;
 }
 
+/** What the app's Supabase client keeps in localStorage for a signed-in user. */
+export async function browserSession(email, password) {
+  const session = await signIn(email, password);
+  return { key: `sb-${new URL(settings.SUPABASE_URL).host.split('.')[0]}-auth-token`, value: JSON.stringify(session) };
+}
+
 async function getJson(path, token) {
   const res = await fetch(`${BASE()}${path}`, { headers: { authorization: `Bearer ${token}` } });
   if (!res.ok) throw new Error(`${path}: ${res.status}`);

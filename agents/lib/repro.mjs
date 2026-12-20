@@ -1,0 +1,430 @@
+// From a filed finding to a replay (#747). Once the triage files an issue, a
+// model turns the persona's recorded steps into a short scenario, the runner
+// plays it on the same build and the bug has to show up. When the issue
+// reaches "On test" or is closed, the runner plays the same scenario without a
+// model and says on the issue whether the bug is gone.
+//
+// Everything about one issue lives in data/repro/<number>/: scenario.json,
+// state.json and what the last replay left.
+
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { MODELS, runClaude } from './claude.mjs';
+import { ACCOUNTS } from './personas.mjs';
+import { buildLabel, buildSteps } from './evidence.mjs';
+import { describeStep, validateScenario } from './replay.mjs';
+import { fetchColumns, scrub } from './triage.mjs';
+
+export const STATUS = {
+  reproduced: 'повторяется',
+  flaky: 'повторяется через раз',
+  'not-reproduced': 'не повторился',
+  'not-scriptable': 'сценарием не проверить',
+  broken: 'сценарий не получился',
+};
+/** Scenarios that can tell whether a fix worked: the bug showed up in them. */
+export const isUsable = (s) => s?.status === 'reproduced' || s?.status === 'flaky';
+
+const START = '<<<SCENARIO';
+const END = 'SCENARIO>>>';
+const MARK = '<!-- qa-agents:repro -->';
+/** Columns where the fix is already on the test site. */
+const FIXED_COLUMNS = ['On test', 'Done'];
+/** An issue may reach "On test" before its deploy ends, and games deploy on their own. */
+export const GRACE_MS = 45 * 60_000;
+const RETRY_MS = 24 * 3600_000;
+/** Calls of the writer: the last one only judges. */
+const MAX_ROUNDS = 7;
+
+const dirOf = (dataDir, n) => path.join(dataDir, 'repro', String(n));
+const readJson = (f) => {
+  try {
+    return JSON.parse(readFileSync(f, 'utf8'));
+  } catch {
+    return null;
+  }
+};
+const save = (dataDir, s) => {
+  mkdirSync(dirOf(dataDir, s.issue), { recursive: true });
+  writeFileSync(path.join(dirOf(dataDir, s.issue), 'state.json'), JSON.stringify(s, null, 2));
+};
+
+export const loadRepro = (dataDir, n) => readJson(path.join(dirOf(dataDir, n), 'state.json'));
+export const loadScenario = (dataDir, n) => readJson(path.join(dirOf(dataDir, n), 'scenario.json'));
+export function listRepros(dataDir) {
+  const root = path.join(dataDir, 'repro');
+  if (!existsSync(root)) return [];
+  return readdirSync(root)
+    .map((n) => loadRepro(dataDir, n))
+    .filter(Boolean)
+    .sort((a, b) => b.issue - a.issue);
+}
+
+const FORMAT = `# Формат сценария
+
+JSON: {"steps": [...], "check": {...}}. Кода писать нельзя, только эти поля.
+
+Элемент ("on" и элементы в проверке) задаётся одним из способов: {"role": "button", "name": "Сохранить", "exact": true}, {"text": "…"}, {"label": "…"}, {"placeholder": "…"}, {"css": "#id"}. Дополнительно: "frame" (селектор iframe, если элемент внутри игры), "within" (элемент, внутри которого искать), "hasText", "nth" (с нуля). Вместо строки в name и text можно регулярное выражение: "/сохран/i".
+
+Шаги, поле "do":
+- signIn {account}: сразу оказаться вошедшим, без формы входа. Может стоять первым, после него нужен goto. Если проблема в самом входе, заполняй форму: текст "QA_…_EMAIL" и "QA_…_PASSWORD" программа заменит настоящими значениями
+- goto {url}; reload; back; newTab {url}; closeTab
+- click, dblclick, hover, scrollTo {on}; fill {on, text}; type {on, text} печатает по букве; select {on, value}; press {key}
+- waitFor {on, state: "visible"|"hidden", timeout}; wait {ms}, не больше 30000
+- remember {as, eval, frame}: запомнить значение выражения из страницы, в проверке оно будет в vars
+- offline, online, slow, fast; away (прошёл час)
+
+Рядом со "steps" может быть "dismiss": [элементы, не больше 5]. Если такой элемент мешает нажать, программа сама его нажимает. В MemDecks при первом заходе на каждую вкладку всплывает подсказка с кнопкой «Понятно» («Got it»): впиши её сюда, а не отдельными шагами.
+
+У любого шага может быть "optional": true (шаг не обязан получиться, например закрыть приветствие) и "say" (шаг словами для человека). Шаг ждёт свой элемент до 10 секунд, необязательный до 4, поэтому лишние wait не нужны.
+
+Проверка "check" описывает, как ДОЛЖНО быть, а не баг: пока баг есть, проверка не выполняется, после исправления выполняется. Поле "expect" словами и ровно одно из:
+- visible, hidden: элемент
+- neverSeen: элемент, который не должен появиться ни разу за весь сценарий. Для плашек, которые видны секунду-другую: hidden их не застанет
+- inViewport: элемент целиком на экране и ничем не закрыт
+- count: {on, equals | min | max}
+- text: {on, contains | notContains}
+- url: часть адреса или регулярное выражение
+- noErrors: true или текст ошибки консоли либо запроса, которого быть не должно
+- responds: true, страница отвечает
+- eval: выражение JavaScript внутри страницы; верни {"ok": …, "actual": …}, чтобы в отчёте было видно, что увидели. Доступны vars. "frame": часть адреса фрейма, если проверять внутри игры
+Дополнительно: "settle" (мс, сколько подождать перед первой проверкой, по умолчанию 1500) и "timeout" (сколько ждать, что проверка выполнится, по умолчанию 8000).`;
+
+function describeReplay(r) {
+  if (!r) return '';
+  const what = {
+    failed: 'все шаги прошли, проверка НЕ выполнилась (так и должно быть, пока баг есть)',
+    passed: 'все шаги прошли, проверка выполнилась: либо она проверяет не то, либо баг не повторился',
+    broken: `шаг ${r.step ?? '?'} не получился`,
+    invalid: 'сценарий не принят, он не запускался',
+  }[r.outcome] ?? r.outcome;
+  return [`Итог: ${what}.`, r.actual ? `Увидели: ${r.actual}` : null, r.error ? `Ошибка: ${r.error}` : null, r.url ? `Страница в конце: ${r.url}` : null, r.errors?.length ? `Ошибки в консоли и сети: ${r.errors.join(' | ')}` : null]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function buildWriterPrompt({ issue, title, finding, persona, report, rel, dir, scenario = null, last = null, repair = false, tries = [], final = false }) {
+  const steps = (report?.steps ?? []).map((s) => `${s.n}. ${s.action} → ${s.result}`).join('\n');
+  const account =
+    persona.account === 'guest'
+      ? 'Аккаунта нет, браузер чистый, приложение встречает как нового гостя.'
+      : persona.account === 'fresh'
+        ? 'Перед каждым запуском заводится новый пустой аккаунт. Вход: шаг signIn с account "QA_FRESH".'
+        : `Аккаунт живой, в нём карточки от прошлых прогонов. Вход: шаг signIn с account ${(ACCOUNTS[persona.account] ?? []).map((k) => `"QA_${k}"`).join(' или ')}. Каждый запуск оставляет в аккаунте свои следы, например сохранённую карточку. Числа сравнивай со значением, запомненным через remember, а не с числом из отчёта.`;
+  return `Тестировщик нашёл проблему в приложении MemDecks. Напиши короткий сценарий, который приводит к этой же проблеме в чистом браузере без участия человека. Программа проиграет его сейчас, чтобы убедиться, что проблема повторяется, и ещё раз после исправления.
+
+# Проблема (задача #${issue}${title ? `: ${title}` : ''})
+
+Где: ${[finding.where?.screen, finding.where?.element].filter(Boolean).join(' · ') || 'не указано'}${finding.where?.url ? `, ${finding.where.url}` : ''}
+Увидели: ${finding.observed}
+${finding.expected ? `Ожидали: ${finding.expected}\n` : ''}Шаг в отчёте: ${finding.step ?? 'не указан'}
+
+# Кто шёл
+
+${persona.device}, движок ${persona.browser ?? 'chromium'}, язык ${persona.locale}, тема ${persona.colorScheme ?? 'light'}. ${account}
+
+# Что есть в файлах
+
+- ${dir}/steps.md: все действия браузера кодом Playwright с адресами и снимками страниц. Отсюда бери элементы.
+- ${rel}/out/page-*.yml: снимки страниц (дерево доступности), имена названы в steps.md. ${finding.screenshot ? `Снимок проблемы: ${rel}/${finding.screenshot} или ${rel}/out/${path.basename(finding.screenshot)}.` : ''}
+
+Ход по отчёту:
+${steps || 'нет'}
+
+${FORMAT}
+
+# Как писать
+
+1. Оставь только шаги, без которых проблемы не будет. Тестировщик сделал десятки действий, к проблеме обычно ведут от трёх до пятнадцати.
+2. Чистый браузер проходит приветствие заново: найди в steps.md, как его проходили, и повтори. Можно начать сразу с нужного адреса, если приложение его открывает.
+3. Бери устойчивые элементы: роль и имя или id. Адреса вида e127 из журнала не работают.
+4. Проверка смотрит ровно на эту проблему. Если проверять текст, проверяй смысл, а не всю строку целиком.
+5. Если проблему нельзя проверить такими шагами (надо доиграть игру, оценить картинку или смысл текста, проблема случается редко), ответь {"scriptable": false, "why": "…"}.
+${scenario ? `
+# ${repair ? 'Сценарий устарел' : 'Прошлая попытка'}
+
+${JSON.stringify(scenario, null, 2)}
+
+${describeReplay(last)}
+
+Экран в конце: ${dir}/last.png, дерево страницы: ${dir}/last.yml. Посмотри на них.
+
+${tries.length > 1 ? `Прошлые попытки по порядку:\n${tries.map((t, i) => `${i + 1}. ${t}`).join('\n')}\n\n` : ''}${final
+    ? `Попытки кончились, новый сценарий уже не запустится. Реши по последнему экрану: {"accept": true}, если проверка не выполнилась из-за этой самой проблемы; {"notReproduced": true}, если приложение на этом месте ведёт себя правильно; {"scriptable": false}, если до места не добраться. У любого ответа поле "why".`
+    : repair
+    ? 'Раньше этот сценарий работал, потом интерфейс поменялся. Исправь только шаги и адреса элементов. Смысл "check" менять нельзя: он проверяет ту же проблему. Если нужного места в приложении больше нет, ответь {"scriptable": false, "why": "…"}.'
+    : last?.outcome === 'failed'
+      ? 'Сверь экран с описанием проблемы. Если видна та же проблема, ответь только {"accept": true, "why": "что видно на экране"}, без шагов. Если проверка не выполнилась по другой причине, дай исправленный сценарий.'
+      : last?.outcome === 'passed'
+        ? 'Если проверка смотрела не туда или не хватило шагов, дай исправленный сценарий. Если всё сделано как у тестировщика, а проблемы на экране нет, ответь {"notReproduced": true, "why": "…"}.'
+        : 'Дай исправленный сценарий. Если по экрану видно, что приложение на этом месте уже ведёт себя правильно и прийти к проблеме больше нельзя, ответь {"notReproduced": true, "why": "…"}.'}
+` : ''}
+# Ответ
+
+Коротко по-русски, что ты решил, и в конце ровно один JSON между строками ${START} и ${END}:
+
+${START}
+{
+  "steps": [
+    { "do": "goto", "url": "/?view=library", "say": "открыть Колоды" },
+    { "do": "click", "on": { "role": "button", "name": "Добавить", "nth": 0 }, "say": "добавить первую колоду" }
+  ],
+  "check": { "expect": "кнопка «Играть» видна целиком", "inViewport": { "role": "button", "name": "/играть/i" } }
+}
+${END}`;
+}
+
+export function extractScenario(text) {
+  const start = text.lastIndexOf(START);
+  const end = text.lastIndexOf(END);
+  if (start < 0 || end < start) return null;
+  try {
+    return JSON.parse(text.slice(start + START.length, end).trim().replace(/^```(?:json)?\s*|\s*```$/g, ''));
+  } catch {
+    return null;
+  }
+}
+
+async function askWriter(ctx, { dataDir, round }) {
+  const dir = dirOf(dataDir, ctx.issue);
+  const prompt = buildWriterPrompt(ctx);
+  writeFileSync(path.join(dir, `prompt-${round}.md`), prompt);
+  const r = await runClaude({
+    prompt,
+    model: MODELS.repro,
+    cwd: dataDir,
+    logFile: path.join(dir, `stream-${round}.jsonl`),
+    timeoutMs: 15 * 60_000,
+    args: ['--strict-mcp-config', '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read,Glob,Grep', '--max-turns', '40'],
+  });
+  return extractScenario(r.text) ?? { error: (r.text || r.stderr || 'пустой ответ').slice(0, 300) };
+}
+
+/**
+ * Writes and proves the scenario of one issue. `play(scenario, outDir)` runs it
+ * once and returns the outcome of playScenario.
+ */
+export async function buildRepro({ dataDir, issue, title, finding, persona, report, rel, build, baseUrl, play, ask = askWriter, log = () => {} }) {
+  const dir = dirOf(dataDir, issue);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'steps.md'), buildSteps(path.join(dataDir, rel, 'stream.jsonl')));
+  const state = {
+    issue,
+    title: title ?? null,
+    persona: persona.id,
+    run: rel,
+    finding: finding.id,
+    observed: finding.observed,
+    build: build?.sha ?? null,
+    at: new Date().toISOString(),
+    checks: [],
+  };
+  const base = { issue, title, finding, persona, report, rel, dir: `repro/${issue}` };
+  const done = (status, extra = {}) => {
+    Object.assign(state, { status }, extra);
+    save(dataDir, state);
+    log(`repro #${issue}: ${status}${extra.why ? `, ${extra.why.slice(0, 120)}` : ''}`);
+    return state;
+  };
+  let scenario = null;
+  let last = null;
+  const tries = [];
+  for (let round = 1; round <= MAX_ROUNDS; round += 1) {
+    const a = await ask({ ...base, scenario, last, tries, final: round === MAX_ROUNDS }, { dataDir, round });
+    if (a.error) return done('broken', { why: `модель не ответила: ${a.error}` });
+    if (a.scriptable === false) return done('not-scriptable', { why: a.why ?? '' });
+    if (a.notReproduced && last) return done('not-reproduced', { why: a.why ?? '' });
+    // The same scenario sent back after it showed the bug is a yes in other words.
+    const same = last?.outcome === 'failed' && a.steps && JSON.stringify([a.steps, a.check]) === JSON.stringify([scenario.steps, scenario.check]);
+    if (a.accept || same) {
+      // Only a replay whose check did not hold may stand for the bug.
+      if (last?.outcome !== 'failed') return done('broken', { why: 'модель приняла сценарий, который не показал проблему' });
+      let failed = 1;
+      let total = 1;
+      for (; total < 3; total += 1) {
+        const r = await play(scenario, dir);
+        if (r.outcome === 'failed') failed += 1;
+        else if (r.outcome !== 'passed') return done('broken', { why: `при повторе: ${r.error ?? r.outcome}` });
+      }
+      return done(failed === total ? 'reproduced' : 'flaky', { why: a.why ?? '', repro: { failed, total }, expect: scenario.check.expect, actual: last.actual });
+    }
+    if (round === MAX_ROUNDS) break;
+    scenario = { ...(a.dismiss ? { dismiss: a.dismiss } : {}), steps: a.steps, check: a.check };
+    const bad = validateScenario(scenario, baseUrl);
+    if (bad.length) last = { outcome: 'invalid', error: bad.join('; ') };
+    else {
+      writeFileSync(path.join(dir, 'scenario.json'), JSON.stringify(scenario, null, 2));
+      last = await play(scenario, dir);
+      log(`repro #${issue}: round ${round}, ${last.outcome}${last.error ? `, ${last.error.slice(0, 120)}` : ''}`);
+      if (last.outcome === 'blocked') return done('broken', { why: last.error });
+    }
+    tries.push(`${last.outcome}${last.step ? `, шаг ${last.step}` : ''}: ${(last.error ?? last.actual ?? '').slice(0, 160)}`);
+  }
+  return done(last?.outcome === 'passed' ? 'not-reproduced' : 'broken', { why: last?.error ?? last?.actual ?? 'не получилось за отведённые попытки' });
+}
+
+/** The part of the issue body about the replay. */
+export function reproSection(state, scenario) {
+  const head = {
+    reproduced: `**Повтор без ИИ:** баг повторился ${state.repro?.failed} из ${state.repro?.total} раз.`,
+    flaky: `**Повтор без ИИ:** баг повторился ${state.repro?.failed} из ${state.repro?.total} раз, он плавающий.`,
+    'not-reproduced': `**Повтор без ИИ:** баг не повторился. ${state.why ?? ''}`.trim(),
+  }[state.status];
+  // What could not be scripted is the runner's business, not the reader's.
+  if (!head) return null;
+  const lines = [MARK, head];
+  if (scenario && isUsable(state)) {
+    lines.push('', 'Короткие шаги:', ...scenario.steps.map((s, i) => `${i + 1}. ${describeStep(s)}`), '', `Проверка: ${state.expect}. Сейчас: ${state.actual}`);
+    lines.push('', 'Когда задача перейдёт в «On test» или закроется, раннер проиграет эти шаги на новой сборке и напишет сюда итог.');
+  }
+  return lines.join('\n');
+}
+
+/** Adds the replay to the issue body, replacing an earlier one. */
+export async function publishRepro({ gh, state, scenario, secrets = [] }) {
+  const section = reproSection(state, scenario);
+  if (!section) return false;
+  const fresh = await gh.getIssue(state.issue);
+  const body = (fresh.body ?? '').split(MARK)[0].trimEnd();
+  await gh.updateIssue(state.issue, { body: `${body}\n\n${scrub(section, secrets)}` });
+  return true;
+}
+
+/** How many clean passes say "fixed" with 95% confidence for a bug seen failed/total times. */
+export function passesNeeded(state) {
+  const { failed = 1, total = 1 } = state.repro ?? {};
+  if (failed >= total) return 2;
+  return Math.min(8, Math.max(2, Math.ceil(Math.log(0.05) / Math.log(1 - failed / total))));
+}
+
+/**
+ * Is it time to check the fix? `fixedSince` is when the runner first saw the
+ * issue as fixed. A failed check is repeated on a new build or a day later.
+ */
+export function isDue(state, { build, now = Date.now() }) {
+  if (!isUsable(state) || !state.fixedSince || state.verified) return false;
+  const last = state.checks.filter((c) => c.at >= state.fixedSince).at(-1);
+  if (!last) return now - Date.parse(state.fixedSince) >= GRACE_MS || Boolean(build?.at && build.at > state.fixedSince);
+  if (build?.sha && last.build !== build.sha) return true;
+  return now - Date.parse(last.at) >= RETRY_MS;
+}
+
+/** Marks which issues are fixed, by board column and issue state. A reopened issue starts over. */
+export async function refreshFixed({ dataDir, gh, states, now = Date.now() }) {
+  const columns = await fetchColumns(gh).catch(() => new Map());
+  for (const s of states) {
+    const i = await gh.getIssue(s.issue).catch(() => null);
+    if (!i) continue;
+    const dropped = i.state === 'closed' && ['not_planned', 'duplicate'].includes(i.state_reason);
+    const fixed = !dropped && (i.state === 'closed' || FIXED_COLUMNS.includes(columns.get(s.issue)));
+    const before = JSON.stringify([s.fixedSince, s.verified, s.title]);
+    if (fixed && !s.fixedSince) s.fixedSince = new Date(now).toISOString();
+    if (!fixed && s.fixedSince) {
+      s.fixedSince = null;
+      s.verified = null;
+    }
+    s.title = i.title;
+    if (JSON.stringify([s.fixedSince, s.verified, s.title]) !== before) save(dataDir, s);
+  }
+}
+
+/** Plays a scenario until it fails once or passes often enough. */
+async function checkOnce({ state, scenario, play, dir }) {
+  const need = passesNeeded(state);
+  let passed = 0;
+  let r = null;
+  while (passed < need) {
+    r = await play(scenario, dir);
+    if (r.outcome !== 'passed') return { ...r, passed, need };
+    passed += 1;
+  }
+  return { ...r, passed, need };
+}
+
+const COMMENT = {
+  passed: (c, s) => `Повтор бага на сборке ${buildLabel({ sha: c.build })}: баг не виден, проверка прошла ${c.passed} из ${c.need} раз${c.rewritten ? '. Шаги пришлось обновить под новый интерфейс, проверка осталась прежней' : ''}.\n\nПроверка: ${s.expect}. Соседние экраны этот повтор не смотрит.`,
+  failed: (c, s) => `Повтор бага на сборке ${buildLabel({ sha: c.build })}: баг всё ещё виден.\n\nДолжно быть: ${s.expect}. Увидели: ${c.actual ?? 'проверка не выполнилась'}.`,
+  broken: (c) => `Повтор бага на сборке ${buildLabel({ sha: c.build })} не дошёл до проверки: ${c.error ?? 'шаг не получился'}. Интерфейс на этом пути поменялся, исправление надо проверить руками.`,
+};
+
+/**
+ * Checks fixes without a model. `mode`:
+ *   fixes    issues that reached "On test" or were closed and were not checked yet
+ *   release  bugs already proved fixed, to catch one that came back
+ * Only when a step no longer works does a model rewrite the steps, and only if
+ * `mayAsk` allows it. Returns one entry per scenario played.
+ */
+export async function checkFixes({ dataDir, gh, build, personas, play, baseUrl, secrets = [], mode = 'fixes', limit = 10, only = null, mayAsk = async () => false, ask = askWriter, now = Date.now(), log = () => {}, quiet = false }) {
+  const usable = listRepros(dataDir).filter(isUsable);
+  let todo;
+  if (only) todo = usable.filter((s) => only.includes(s.issue));
+  else if (mode === 'release') todo = usable.filter((s) => s.verified);
+  else {
+    const open = usable.filter((s) => !s.verified);
+    if (!open.length || !gh?.configured) return [];
+    await refreshFixed({ dataDir, gh, states: open, now });
+    todo = open.filter((s) => isDue(s, { build, now }));
+  }
+  const out = [];
+  for (const state of todo.slice(0, limit)) {
+    const persona = personas.find((p) => p.id === state.persona);
+    let scenario = loadScenario(dataDir, state.issue);
+    if (!persona || !scenario) continue;
+    const dir = dirOf(dataDir, state.issue);
+    const run = (s, d) => play(s, d, persona);
+    let r = await checkOnce({ state, scenario, play: run, dir });
+    let rewritten = false;
+    if (r.outcome === 'broken' && (await mayAsk())) {
+      const a = await ask(
+        { issue: state.issue, title: state.title, finding: { id: state.finding, observed: state.observed, expected: state.expect }, persona, report: null, rel: state.run, dir: `repro/${state.issue}`, scenario, last: r, repair: true },
+        { dataDir, round: 'repair' },
+      );
+      // The check stays what it was when it caught the bug; only the way to it may change.
+      const next = a.steps ? { ...(a.dismiss ?? scenario.dismiss ? { dismiss: a.dismiss ?? scenario.dismiss } : {}), steps: a.steps, check: { ...scenario.check } } : null;
+      if (next && !validateScenario(next, baseUrl).length) {
+        const again = await checkOnce({ state, scenario: next, play: run, dir });
+        if (again.outcome === 'passed' || again.outcome === 'failed') {
+          r = again;
+          scenario = next;
+          rewritten = true;
+          writeFileSync(path.join(dir, 'scenario.json'), JSON.stringify(next, null, 2));
+        }
+      }
+    }
+    const check = { at: new Date(now).toISOString(), build: build?.sha ?? null, mode, outcome: r.outcome, passed: r.passed, need: r.need, actual: r.actual ?? null, error: r.error ?? null, ...(rewritten ? { rewritten } : {}) };
+    const before = state.checks.at(-1);
+    state.checks = [...state.checks, check].slice(-20);
+    if (r.outcome === 'passed') state.verified = { at: check.at, build: check.build };
+    if (r.outcome === 'failed' && state.verified) Object.assign(state, { verified: null, returned: check.at });
+    save(dataDir, state);
+    log(`replay #${state.issue}: ${r.outcome}${r.outcome === 'passed' ? ` ${r.passed}/${r.need}` : `, ${(r.error ?? r.actual ?? '').slice(0, 120)}`}`);
+    // A site that did not answer says nothing about the fix, and the same news is told once.
+    const news = r.outcome !== 'blocked' && !(mode === 'release' && r.outcome === 'passed') && (before?.outcome !== r.outcome || mode === 'release');
+    if (news && !quiet && gh?.configured) await gh.comment(state.issue, scrub(COMMENT[r.outcome](check, state), secrets)).catch((e) => log(`replay #${state.issue}: comment failed, ${e.message}`));
+    out.push({ issue: state.issue, title: state.title, ...check, news });
+  }
+  return out;
+}
+
+/** Telegram lines about replays. */
+export function describeChecks(results, { repo = process.env.QA_AGENTS_GITHUB_REPO, release = false } = {}) {
+  if (!results?.length) return [];
+  const link = (n) => (repo ? `\n  https://github.com/${repo}/issues/${n}` : '');
+  const name = (r) => `#${r.issue}${r.title ? ` ${r.title.replace(/^QA-агент:\s*/, '')}` : ''}`;
+  const lines = [];
+  if (release) lines.push('', `Повтор исправленных багов: ${results.filter((r) => r.outcome === 'passed').length} из ${results.length} чисто`);
+  const shown = results.filter((r) => r.news);
+  if (!release && shown.length) lines.push('', 'Проверка исправлений без ИИ:');
+  for (const r of shown) {
+    if (r.outcome === 'passed') lines.push(`• исправлено: ${name(r)}`);
+    if (r.outcome === 'failed') lines.push(`• ${release ? 'вернулось' : 'всё ещё видно'}: ${name(r)}${link(r.issue)}`);
+    if (r.outcome === 'broken') lines.push(`• повтор не дошёл до проверки, нужен человек: ${name(r)}${link(r.issue)}`);
+  }
+  return lines;
+}
+
+/** Telegram lines about the scenarios written for new issues. */
+export function describeRepros(states) {
+  if (!states?.length) return [];
+  return ['', 'Повтор новых багов без ИИ:', ...states.map((s) => `• #${s.issue}: ${STATUS[s.status]}${s.repro ? ` (${s.repro.failed} из ${s.repro.total})` : ''}`)];
+}

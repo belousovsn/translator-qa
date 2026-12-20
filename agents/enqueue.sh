@@ -11,6 +11,7 @@
 set -euo pipefail
 
 QUEUE="${QA_AGENTS_QUEUE:-/var/lib/qa-agents/queue}"
+DATA="${QA_AGENTS_HOME:-/var/lib/qa-agents/data}"
 read -r verb a b extra <<<"${SSH_ORIGINAL_COMMAND:-}" || true
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 if [[ "$verb" == "enqueue" && "$a" =~ ^[0-9a-f]{7,40}$ && -z "${b:-}" ]]; then
@@ -27,6 +28,13 @@ mkdir -p "$QUEUE"
 head -c 400000 >"$file.part"
 mv "$file.part" "$file"
 echo "queued $(basename "$file")"
+
+# The caller sends this only after a green deploy, so it is what the test site
+# runs now: findings and replays name the build they saw.
+if [[ "$verb" == "enqueue" && -d "$DATA" ]]; then
+  printf '{"sha":"%s","at":"%s"}\n' "$a" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" >"$DATA/build.json.part"
+  mv "$DATA/build.json.part" "$DATA/build.json"
+fi
 
 # The worker holds the run lock; when one is already running it picks this job
 # up when it finishes, so a busy lock is not an error.
