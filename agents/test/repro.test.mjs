@@ -54,6 +54,8 @@ assert.equal(ok.status, 'reproduced');
 assert.deepEqual(ok.repro, { failed: 3, total: 3 });
 assert.deepEqual(loadScenario(dir, 1), scenario);
 assert.equal((await build(2, [scenario, { accept: true }], [failed, passed, failed])).status, 'flaky');
+assert.equal((await build(11, [scenario, { accept: true }], [failed, { outcome: 'broken', error: 'медленно' }, failed, failed])).status, 'reproduced', 'one slow step is tried again');
+assert.equal((await build(12, [scenario, { accept: true }], [failed, { outcome: 'broken', error: 'x' }, { outcome: 'broken', error: 'x' }])).status, 'broken');
 assert.equal((await build(3, [scenario, { notReproduced: true, why: 'нет' }], [passed])).status, 'not-reproduced');
 assert.equal((await build(4, [{ scriptable: false, why: 'картинка' }], [])).status, 'not-scriptable');
 assert.equal((await build(5, [scenario, { accept: true }], [passed])).status, 'broken', 'a passing replay cannot stand for the bug');
@@ -119,7 +121,7 @@ assert.equal(gh.comments.length, 1);
 
 // A moved button: the model may change the way, not the check.
 const moved = { steps: [scenario.steps[0]], check: { expect: 'всё хорошо', url: '/' } };
-r = await check(at(GRACE_MS + 3), 'b3', [{ outcome: 'broken', step: 2, error: 'нет кнопки' }, passed, passed], { mayAsk: async () => true, ask: async () => moved });
+r = await check(at(GRACE_MS + 3), 'b3', [{ outcome: 'broken', step: 2, error: 'нет кнопки' }, { outcome: 'broken', step: 2, error: 'нет кнопки' }, passed, passed], { mayAsk: async () => true, ask: async () => moved });
 assert.deepEqual([r[0].outcome, r[0].rewritten], ['passed', true]);
 assert.deepEqual(loadScenario(dir, 1), { steps: moved.steps, check: scenario.check });
 assert.match(gh.comments.at(-1)[1], /баг не виден, проверка прошла 2 из 2 раз\. Шаги пришлось обновить/);

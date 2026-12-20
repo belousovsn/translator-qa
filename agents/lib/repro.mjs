@@ -204,6 +204,12 @@ export function extractScenario(text) {
   }
 }
 
+/** One slow answer of the site is not a changed screen: a step that did not work gets a second try. */
+async function playTwice(play, scenario, dir) {
+  const r = await play(scenario, dir);
+  return r.outcome === 'broken' ? play(scenario, dir) : r;
+}
+
 async function askWriter(ctx, { dataDir, round }) {
   const dir = dirOf(dataDir, ctx.issue);
   const prompt = buildWriterPrompt(ctx);
@@ -262,7 +268,7 @@ export async function buildRepro({ dataDir, issue, title, finding, persona, repo
       let failed = 1;
       let total = 1;
       for (; total < 3; total += 1) {
-        const r = await play(scenario, dir);
+        const r = await playTwice(play, scenario, dir);
         if (r.outcome === 'failed') failed += 1;
         else if (r.outcome !== 'passed') return done('broken', { why: `при повторе: ${r.error ?? r.outcome}` });
       }
@@ -365,7 +371,7 @@ async function checkOnce({ state, scenario, play, dir }) {
   let passed = 0;
   let r = null;
   while (passed < need) {
-    r = await play(scenario, dir);
+    r = await playTwice(play, scenario, dir);
     if (r.outcome !== 'passed') return { ...r, passed, need };
     passed += 1;
   }

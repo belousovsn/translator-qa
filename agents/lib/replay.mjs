@@ -207,6 +207,16 @@ async function readCards(state, scenario, opts) {
   }
 }
 
+/**
+ * A person starts acting when the page stops loading; a program is half a second
+ * faster than that and meets errors nobody sees. A page that never goes quiet
+ * is not waited for longer than this.
+ */
+async function quiet(page, response) {
+  await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+  return response;
+}
+
 async function runStep(state, s, { baseUrl, secrets, since }) {
   const { page } = state;
   const timeout = Math.min(s.timeout ?? (s.optional ? OPTIONAL_TIMEOUT : STEP_TIMEOUT), 30_000);
@@ -229,7 +239,7 @@ async function runStep(state, s, { baseUrl, secrets, since }) {
       return null;
     }
     case 'goto':
-      return page.goto(new URL(s.url, baseUrl).href, { waitUntil: 'load', timeout: 30_000 });
+      return quiet(page, await page.goto(new URL(s.url, baseUrl).href, { waitUntil: 'load', timeout: 30_000 }));
     case 'click':
       return at().click({ timeout });
     case 'dblclick':
@@ -254,7 +264,7 @@ async function runStep(state, s, { baseUrl, secrets, since }) {
       state.vars[s.as] = await evalIn(page, s.eval, state.vars, s.frame);
       return null;
     case 'reload':
-      return page.reload({ waitUntil: 'load', timeout: 30_000 });
+      return quiet(page, await page.reload({ waitUntil: 'load', timeout: 30_000 }));
     case 'back':
       return page.goBack({ timeout });
     case 'offline':
@@ -275,7 +285,7 @@ async function runStep(state, s, { baseUrl, secrets, since }) {
     case 'newTab':
       state.page = await state.context.newPage();
       await state.watch(state.page);
-      if (s.url) await state.page.goto(new URL(s.url, baseUrl).href, { waitUntil: 'load', timeout: 30_000 });
+      if (s.url) await quiet(state.page, await state.page.goto(new URL(s.url, baseUrl).href, { waitUntil: 'load', timeout: 30_000 }));
       return null;
     case 'closeTab':
       await page.close();
