@@ -7,7 +7,9 @@
 // Outcomes:
 //   passed   the check holds: the bug is not there
 //   failed   every step worked and the check does not hold: the bug is there
-//   broken   a step before the check did not work: the scenario is out of date
+//   broken   a step before the check did not work: the scenario is out of date;
+//            or the check itself could not look (`checkError`), which says
+//            nothing about the bug either
 //   blocked  the site did not let the scenario through (down, sign-up limit)
 
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -16,6 +18,8 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { browserSession, cardName, openCards } from './accounts.mjs';
 import { contextOptions } from './browser.mjs';
+import { readFonts } from './environment.mjs';
+import { MAX_PAUSE, MAX_PAUSES, totalPause } from './pace.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -92,6 +96,9 @@ const hostAllowed = (url, baseUrl) => {
 
 /** Compiles an expression without running it: a typo is found before a browser starts. */
 function badExpression(expr) {
+  // #968: a caught error became "the bug is there" in every state of the app.
+  if (/\bcontent(Document|Window)\b/.test(expr)) return 'документ фрейма со страницы не прочитать, игры открыты с другого адреса; укажи "frame" рядом с eval, и выражение выполнится внутри фрейма';
+  if (/\bcatch\b/.test(expr)) return 'не лови ошибки в выражении: пойманная ошибка выглядит как баг';
   try {
     new vm.Script(`(async (vars) => (${expr}))`);
     return null;
@@ -113,8 +120,10 @@ export function validateScenario(s, baseUrl, accounts = []) {
     else if (!STEPS[x.do](x)) bad.push(`шаг ${i + 1} (${x.do}): не хватает полей или они неверного вида`);
     else if (x.account && !accounts.includes(x.account)) bad.push(`шаг ${i + 1}: аккаунт ${x.account} не этого персонажа, можно: ${accounts.join(', ') || 'никакой'}`);
     else if (x.url && !hostAllowed(x.url, baseUrl)) bad.push(`шаг ${i + 1}: чужой адрес ${x.url}`);
+    else if (x.pause != null && !(x.pause >= 0 && x.pause <= MAX_PAUSE)) bad.push(`шаг ${i + 1}: "pause" от 0 до ${MAX_PAUSE} мс`);
     else if (x.do === 'remember' && badExpression(x.eval)) bad.push(`шаг ${i + 1}: ${badExpression(x.eval)}`);
   });
+  if (totalPause({ steps: s.steps.filter(Boolean) }) > MAX_PAUSES) bad.push(`все "pause" вместе больше ${MAX_PAUSES / 60_000} мин`);
   if (s.dismiss != null && !(Array.isArray(s.dismiss) && s.dismiss.length <= 5 && s.dismiss.every(isTarget))) bad.push('"dismiss" должен быть списком не больше чем из 5 элементов');
   // The app must not have read the cards yet when one of them goes.
   const deletes = s.steps.filter((x) => x?.do === 'deleteCard').length;
@@ -144,10 +153,16 @@ const target = (t) => {
   return [own, ...extra].join(' ');
 };
 
+const seconds = (ms) => `${Math.round((ms ?? 0) / 100) / 10} с`;
+
 /** One step as a person reads it in the issue. */
 export function describeStep(s) {
   const on = target(s.on);
-  return s.say ?? {
+  return `${s.pause ? `через ${seconds(s.pause)} ` : ''}${s.say ?? whatStep(s, on)}`;
+}
+
+function whatStep(s, on) {
+  return {
     deleteCard: `удалить из тестового аккаунта карточку «${s.word} → ${s.translation}», если она осталась от прошлого раза`,
     signIn: 'войти в тестовый аккаунт',
     goto: `открыть ${s.url}`,
@@ -160,7 +175,7 @@ export function describeStep(s) {
     press: `нажать клавишу ${s.key}`,
     scrollTo: `прокрутить до ${on}`,
     waitFor: `дождаться ${on}`,
-    wait: `подождать ${Math.round((s.ms ?? 0) / 100) / 10} с`,
+    wait: `подождать ${seconds(s.ms)}`,
     remember: `запомнить значение «${s.as}»`,
     reload: 'обновить страницу',
     back: 'вернуться назад',
@@ -181,11 +196,71 @@ function secret(text, secrets) {
   return secrets[text];
 }
 
+// Runs inside the page around an expression. A frame of another site has no
+// readable document: contentDocument is null and contentWindow.document throws.
+// An expression that swallows it answers the same whatever the app does (#968),
+// so touching such a frame is noted here.
+const watchFrames = async (run, vars) => {
+  const proto = HTMLIFrameElement.prototype;
+  const own = ['contentDocument', 'contentWindow'].map((k) => [k, Object.getOwnPropertyDescriptor(proto, k)]);
+  let blind = false;
+  for (const [k, d] of own) {
+    Object.defineProperty(proto, k, {
+      ...d,
+      get() {
+        const v = d.get.call(this);
+        let readable = !this.isConnected;
+        try {
+          readable ||= Boolean(k === 'contentDocument' ? v : v.document);
+        } catch {}
+        if (!readable) blind = true;
+        return v;
+      },
+    });
+  }
+  try {
+    const value = await run(vars);
+    return { value, blind };
+  } catch (e) {
+    if (blind) return { blind };
+    throw e;
+  } finally {
+    for (const [k, d] of own) Object.defineProperty(proto, k, d);
+  }
+};
+
 /** Evaluates an expression inside the page, or inside the frame whose address contains `frame`. */
 async function evalIn(page, expr, vars, frame) {
   const where = frame ? page.frames().find((f) => f.url().includes(frame)) : page;
   if (!where) throw new Error(`нет фрейма с адресом «${frame}»`);
-  return where.evaluate(`(async (vars) => (${expr}))(${JSON.stringify(vars)})`);
+  const { value, blind } = await where.evaluate(`(${watchFrames})(async (vars) => (${expr}), ${JSON.stringify(vars)})`);
+  if (blind) throw new Error('выражение читало документ фрейма с другого адреса, а он со страницы недоступен');
+  return value;
+}
+
+/** Nothing was read: the element was not there yet, or the text was not a number. */
+const isNothing = (v) => v == null || Number.isNaN(v) || (typeof v === 'string' && !v.trim());
+const isZero = (v) => v === 0 || (typeof v === 'string' && /^\s*0\s*$/.test(v));
+
+/**
+ * Reads a value for the check. A screen shows nothing or a zero until its data
+ * comes, and a wrong expression gives them forever (#970: "0 cards" of 49).
+ * Compared with such a value the app is always wrong, so the step fails instead.
+ */
+async function readValue(page, s, vars) {
+  const until = Date.now() + Math.min(s.timeout ?? 8000, 30_000);
+  for (;;) {
+    let value;
+    let error = null;
+    try {
+      value = await evalIn(page, s.eval, vars, s.frame);
+    } catch (e) {
+      error = e;
+    }
+    if (!error && !isNothing(value) && (s.zeroOk || !isZero(value))) return value;
+    if (Date.now() >= until) throw error ?? new Error(`значение «${s.as}» не прочиталось: получилось ${JSON.stringify(value) ?? value}${isZero(value) ? '. Если ноль здесь верный, поставь шагу "zeroOk": true' : ''}`);
+    await page.waitForTimeout(400);
+  }
 }
 
 /** The cards of one account, signed in once per play. */
@@ -261,7 +336,7 @@ async function runStep(state, s, { baseUrl, secrets, since }) {
     case 'wait':
       return page.waitForTimeout(s.ms);
     case 'remember':
-      state.vars[s.as] = await evalIn(page, s.eval, state.vars, s.frame);
+      state.vars[s.as] = await readValue(page, s, state.vars);
       return null;
     case 'reload':
       return quiet(page, await page.reload({ waitUntil: 'load', timeout: 30_000 }));
@@ -298,7 +373,15 @@ async function runStep(state, s, { baseUrl, secrets, since }) {
 
 const addedCards = (before, after) => [...after].filter(([id]) => !before.has(id)).map(([, c]) => c);
 
-/** One look at the check: does it hold, and what was there instead. */
+/** The check has nothing to look at: the way led elsewhere, or the screen changed. */
+async function mustExist(l) {
+  if (!(await l.count())) throw new Error('элемента, который смотрит проверка, нет на странице');
+}
+
+/**
+ * One look at the check: does it hold, and what was there instead. Throws when
+ * the check could not look; that is an error of the check, not the bug.
+ */
 async function look(state, c, { baseUrl, readNow }) {
   const { page } = state;
   if (c.visible) {
@@ -312,6 +395,7 @@ async function look(state, c, { baseUrl, readNow }) {
   if (c.neverSeen) return { ok: !state.seen, actual: state.seen ?? 'не появлялся' };
   if (c.inViewport) {
     const l = locate(page, c.inViewport).first();
+    await mustExist(l);
     if (!(await l.isVisible())) return { ok: false, actual: 'элемента не видно' };
     const box = await l.boundingBox();
     const view = page.viewportSize();
@@ -330,16 +414,20 @@ async function look(state, c, { baseUrl, readNow }) {
     return { ok, actual: `элементов ${n}` };
   }
   if (c.text) {
-    const text = short(await locate(page, c.text.on).first().innerText({ timeout: 2000 }), 500);
+    const on = locate(page, c.text.on).first();
+    await mustExist(on);
+    const text = short(await on.innerText({ timeout: 2000 }), 500);
     const has = (v) => (v instanceof RegExp ? v.test(text) : text.includes(v));
     const ok = (c.text.contains == null || has(asMatcher(c.text.contains))) && (c.text.notContains == null || !has(asMatcher(c.text.notContains)));
     return { ok, actual: `текст «${text}»` };
   }
   if (c.eval) {
     const v = await evalIn(page, c.eval, state.vars, c.frame);
-    // {ok, actual} lets the expression say what it saw; anything else is judged as true or not.
-    if (v && typeof v === 'object' && 'ok' in v) return { ok: Boolean(v.ok), actual: short(JSON.stringify(v.actual ?? v)) };
-    return { ok: v === true, actual: short(JSON.stringify(v)) };
+    // {ok, actual} lets the expression say what it saw, {error} that it could not look.
+    if (v?.error) throw new Error(short(typeof v.error === 'string' ? v.error : JSON.stringify(v.error)));
+    const ok = v && typeof v === 'object' ? v.ok : v;
+    if (typeof ok !== 'boolean') throw new Error(`выражение должно вернуть true или false, а вернуло ${short(JSON.stringify(v) ?? String(v), 120)}`);
+    return { ok, actual: short(JSON.stringify(v.actual ?? v)) };
   }
   if (c.url) {
     const m = asMatcher(c.url);
@@ -352,8 +440,9 @@ async function look(state, c, { baseUrl, readNow }) {
     return { ok: !hits.length, actual: hits.length ? short(hits.slice(0, 3).join(' | ')) : 'ошибок нет' };
   }
   if (c.responds) {
-    const alive = await Promise.race([page.evaluate('1').then(() => true), new Promise((r) => setTimeout(() => r(false), 10_000))]);
-    return { ok: alive, actual: alive ? 'страница отвечает' : 'страница не ответила за 10 с' };
+    // A crashed page throws here, and that is the bug itself.
+    const alive = await Promise.race([page.evaluate('1').then(() => true, () => false), new Promise((r) => setTimeout(() => r(false), 10_000))]);
+    return { ok: alive, actual: alive ? 'страница отвечает' : 'страница не ответила' };
   }
   if (c.newCards) {
     // Asked from the account: a list on the screen may be filtered, cut or still loading.
@@ -418,7 +507,8 @@ export async function playScenario({ scenario, persona, baseUrl, secrets = EMPTY
   mkdirSync(outDir, { recursive: true });
   const browser = await playwright[persona.browser ?? 'chromium'].launch({ headless: true });
   const state = { page: null, context: null, vars: {}, errors: [], limited: false, accounts: {}, deleted: 0 };
-  const result = { outcome: 'broken', step: null, error: null, actual: null };
+  const result = { outcome: 'broken', step: null, error: null, actual: null, env: { browser: `${persona.browser ?? 'chromium'} ${browser.version()}`, fonts: readFonts() } };
+  const timeLimit = REPLAY_TIMEOUT + totalPause(scenario);
   const play = async () => {
     state.context = await browser.newContext(contextOptions(persona));
     if (trace) await state.context.tracing.start({ screenshots: true, snapshots: true });
@@ -442,6 +532,7 @@ export async function playScenario({ scenario, persona, baseUrl, secrets = EMPTY
     for (const [i, s] of scenario.steps.entries()) {
       state.step = i + 1;
       if (state.before === undefined && s.do !== 'deleteCard') state.before = await readCards(state, scenario, opts);
+      if (s.pause) await new Promise((done) => setTimeout(done, s.pause));
       try {
         const res = await runStep(state, s, { baseUrl, secrets, since });
         if (s.do === 'goto' && res && res.status() >= 500) throw Object.assign(new Error(`стенд ответил ${res.status()}`), { down: true });
@@ -457,16 +548,16 @@ export async function playScenario({ scenario, persona, baseUrl, secrets = EMPTY
     Object.assign(result, { outcome: c.ok ? 'passed' : 'failed', actual: c.actual });
     const after = state.before && (await readCards(state, scenario, opts));
     if (after) result.cards = { before: state.before.size, after: after.size, added: addedCards(state.before, after).map((x) => x.name), deleted: state.deleted };
+    // A check that threw never looked at the app; for `newCards` it is the account that did not answer.
     if (c.threw && scenario.check.newCards) Object.assign(result, { outcome: 'blocked', error: c.actual });
-    // An expression that threw never looked at the app.
-    if (!c.ok && c.threw && scenario.check.eval) Object.assign(result, { outcome: 'broken', error: `проверка не выполнилась: ${c.actual}` });
+    else if (c.threw) Object.assign(result, { outcome: 'broken', checkError: true, actual: null, error: `проверка не сработала: ${c.actual}` });
   };
   let timer;
   try {
     await Promise.race([
       play(),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`сценарий не уложился в ${REPLAY_TIMEOUT / 60_000} мин`)), REPLAY_TIMEOUT);
+        timer = setTimeout(() => reject(new Error(`сценарий не уложился в ${Math.round(timeLimit / 60_000)} мин`)), timeLimit);
       }),
     ]);
   } catch (e) {

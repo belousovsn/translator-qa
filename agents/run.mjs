@@ -26,6 +26,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeMcpConfig } from './lib/browser.mjs';
 import { decide, MODELS, probeLimit, runClaude } from './lib/claude.mjs';
+import { holdTasks, releaseTasks, tasksHeld, waitForLimit as waitForWindow } from './lib/limit.mjs';
 import { planEvents } from './lib/events.mjs';
 import { goalPool, pickGoals } from './lib/goals.mjs';
 import { backfill, historyEntry, lastGoals, readHistory, recordRun } from './lib/coverage.mjs';
@@ -73,7 +74,6 @@ function setStatus(state, extra = {}) {
 }
 // The repo's accepted list plus what was decided on the page.
 const known = (opts) => [readFileSync(path.join(here, 'accepted.md'), 'utf8'), describeKnowledge(loadKnowledge(DATA), opts)].filter(Boolean).join('\n\n');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const PAGE_URL = process.env.QA_AGENTS_PAGE_URL;
 
 /** The triage agent files what the batch found. Never fails the batch. */
@@ -201,19 +201,22 @@ function prune(personaId) {
   for (const old of prunableRuns(DATA, personaId)) rmSync(old.dir, { recursive: true, force: true });
 }
 
-async function waitForLimit() {
+/**
+ * Waits for the window. The run lock is held all this time, so fixes that reach
+ * the test site meanwhile are checked from here: a replay needs no model. One
+ * that does (a moved button) is kept for after the wait.
+ */
+async function waitForLimit(personas) {
   if (flag('no-probe')) return { action: 'run', reason: 'проба отключена' };
-  const started = Date.now();
-  for (;;) {
-    const d = decide(await probeLimit());
-    log('limit:', d.action, d.reason);
-    if (d.action === 'wait') setStatus('waiting', { reason: d.reason, until: new Date(d.until * 1000).toISOString() });
-    if (d.action !== 'wait') return { ...d, waitedMin: Math.round((Date.now() - started) / 60000) };
-    const ms = d.until * 1000 - Date.now();
-    if (Date.now() - started + ms > 6 * 3600 * 1000) return { action: 'skip', reason: 'ждём дольше 6 часов' };
-    log(`waiting ${Math.round(ms / 60000)} min for the window to reset`);
-    await sleep(Math.max(ms, 60_000));
-  }
+  const defer = new Set();
+  const decision = await waitForWindow({
+    probe: probeLimit,
+    log,
+    onWait: (d) => setStatus('waiting', { reason: d.reason, until: new Date(d.until * 1000).toISOString() }),
+    idle: () => replayAndTell(personas, { mayAsk: async () => false, defer }),
+  });
+  if (decision.action === 'run') releaseTasks(DATA);
+  return decision;
 }
 
 /**
@@ -421,15 +424,23 @@ function sourceOf(issue) {
   return item ? { issue, rel: item.source.run, finding: item.source.finding } : null;
 }
 
+/** Runs one task. False when the limit is spent: the task then stays in the queue. */
 async function runTask(job, personas) {
   log(`task: ${job.kind}${job.issue ? ` #${job.issue}` : ''}`);
-  const decision = await waitForLimit();
-  if (decision.action === 'skip') return log(`task ${job.kind}: skipped, ${decision.reason}`);
-  if (job.kind === 'selfcheck') return runSelfcheck(personas);
-  if (job.kind === 'missed') return runMissed(personas);
-  const source = sourceOf(job.issue);
-  if (source) await makeRepro(source, personas);
-  return renderSite(DATA, personas);
+  const decision = await waitForLimit(personas);
+  if (decision.action === 'skip') {
+    holdTasks(DATA, decision);
+    log(`task ${job.kind}: left in the queue, ${decision.reason}`);
+    return false;
+  }
+  if (job.kind === 'selfcheck') await runSelfcheck(personas);
+  else if (job.kind === 'missed') await runMissed(personas);
+  else {
+    const source = sourceOf(job.issue);
+    if (source) await makeRepro(source, personas);
+    renderSite(DATA, personas);
+  }
+  return true;
 }
 
 async function main() {
@@ -492,7 +503,7 @@ async function main() {
   const blocked = chosen.filter((p) => !isRunnable(p));
   if (blocked.length) throw new Error(`waiting for test accounts: ${blocked.map((p) => p.id).join(', ')}`);
 
-  const decision = await waitForLimit();
+  const decision = await waitForLimit(personas);
   if (decision.action === 'skip') {
     if (!flag('no-notify')) await sendTelegram(`QA-агенты: прогон пропущен, ${decision.reason}`);
     log('skipped:', decision.reason);
@@ -522,6 +533,9 @@ async function main() {
 async function runQueue(personas) {
   const queueDir = QUEUE;
   const runnable = personas.filter(isRunnable);
+  // Every task needs a model, so the first one that meets a spent limit stops
+  // them all: for this worker here, for the next ones by the hold on disk.
+  let stopped = null;
   for (;;) {
     // Manual runs from the page go first: someone is waiting for them.
     const [manual] = readManual(queueDir);
@@ -531,7 +545,7 @@ async function runQueue(personas) {
       log(`manual: ${chosen.map((p) => p.id).join(', ') || 'nothing runnable'}`);
       if (chosen.length) {
         setStatus('probing');
-        const decision = await waitForLimit();
+        const decision = await waitForLimit(personas);
         if (decision.action === 'skip') {
           if (!flag('no-notify')) await sendTelegram(`QA-агенты, ручной запуск: пропущен, ${decision.reason}`);
         } else {
@@ -570,14 +584,18 @@ async function runQueue(personas) {
     // when a fix arrives. Without a deploy this catches issues moved by hand.
     await replayAndTell(personas);
     if (!jobs.length) {
-      const [task] = readTasks(queueDir);
-      if (!task) {
+      const tasks = readTasks(queueDir);
+      const held = stopped ?? tasksHeld(DATA);
+      if (!tasks.length || held) {
+        if (tasks.length) log(`${tasks.length} task(s) wait in the queue, ${held.reason}`);
         setStatus('idle');
         return;
       }
+      const [task] = tasks;
       currentJobs = [task.file];
-      await runTask(task, personas).catch((e) => log(`task ${task.kind}: ${e.message}`));
-      dropJobs(queueDir, [task]);
+      const done = await runTask(task, personas).catch((e) => (log(`task ${task.kind}: ${e.message}`), true));
+      if (done) dropJobs(queueDir, [task]);
+      else stopped = tasksHeld(DATA) ?? { reason: 'проба не прошла' };
       currentJobs = [];
       continue;
     }
@@ -600,7 +618,7 @@ ${plan.error.slice(0, 200)}`);
       currentJobs = [];
       continue;
     }
-    const decision = await waitForLimit();
+    const decision = await waitForLimit(personas);
     if (decision.action === 'skip') {
       if (!flag('no-notify')) await sendTelegram(`QA-агенты ${head}: прогон пропущен, ${decision.reason}`);
       dropJobs(queueDir, jobs);
@@ -640,7 +658,7 @@ async function runRelease(job, runnable, personas) {
   };
   log(`release: PR #${job.pr} ${job.sha}, ${runnable.map((p) => p.id).join(', ')}`);
   setStatus('probing');
-  const decision = await waitForLimit();
+  const decision = await waitForLimit(personas);
   if (decision.action === 'skip') {
     if (!flag('no-notify')) await sendTelegram(`QA-агенты, ${head}: прогон пропущен, ${decision.reason}`);
     await commentPr(`Прогон пропущен: ${decision.reason}.`);

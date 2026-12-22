@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { backfill, goalCoverage, historyEntry, lastGoals, pageCoverage, quality, readHistory, recordRun } from '../lib/coverage.mjs';
-import { buildSteps, pageNames, readBuild, readTrace } from '../lib/evidence.mjs';
+import { buildSteps, readActions, pageNames, readBuild, readTrace } from '../lib/evidence.mjs';
 import { goalPool, pickGoals } from '../lib/goals.mjs';
 import { issueFacts } from '../lib/triage.mjs';
 
@@ -60,7 +60,7 @@ writeFileSync(stream, [
 assert.equal(backfill(fresh, [persona], 'https://test.memdecks.com'), 1);
 assert.equal(backfill(fresh, [persona], 'https://test.memdecks.com'), 0, 'only once');
 assert.deepEqual(readHistory(fresh)[0].pages, ['/', '/?view=library']);
-const steps = buildSteps(stream);
+const steps = buildSteps(readActions(stream));
 assert.match(steps, /#1 await page\.getByRole\('button', \{ name: 'Играть' \}\)\.click\(\);\n {3}страница: https:\/\/test\.memdecks\.com\/\?view=library&x=1, снимок out\/page-1\.yml/);
 assert.match(steps, /#2 click \{"target":"e6"\}\n {3}не вышло: Error: Ref e6 not found/);
 assert.doesNotMatch(steps, /#3/);

@@ -28,5 +28,6 @@ const fresh = decide(probe(windows(0.03, 0.1)), { now });
 assert.equal(fresh.action, 'run');
 assert.equal(fresh.reason, '5 ч занято 3%, неделя 10%');
 assert.equal(decide(probe(windows(0.6, 0.1)), { now }).until, now + 3600 + 300);
-assert.equal(decide(probe(windows(0.1, 0.95)), { now }).action, 'skip');
+const spent = decide(probe(windows(0.1, 0.95)), { now });
+assert.deepEqual([spent.action, spent.until], ['skip', now + 4 * 86400]);
 console.log('decide ok');

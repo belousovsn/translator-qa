@@ -232,7 +232,7 @@ function renderKnowledge(k) {
 
 const day = (iso) => (iso ? esc(fmtDate(iso).slice(0, 5)) : 'никогда');
 
-const CHECK = { passed: 'исправлено', failed: 'всё ещё видно', broken: 'не дошёл до проверки', blocked: 'стенд не ответил' };
+const CHECK = { passed: 'исправлено', failed: 'всё ещё видно', 'env-changed': 'не видно, но у раннера поменялось окружение,', broken: 'не дошёл до проверки', blocked: 'стенд не ответил' };
 
 /** Replays of filed bugs: did the bug show up, and what the last look after the fix said. */
 function renderRepros(dataDir, k) {
@@ -243,7 +243,7 @@ function renderRepros(dataDir, k) {
     .map((s) => {
       const last = s.checks?.at(-1);
       const has = (f) => existsSync(path.join(dataDir, 'repro', String(s.issue), f));
-      const result = last ? `${CHECK[last.outcome] ?? esc(last.outcome)} на сборке ${esc((last.build ?? '?').slice(0, 7))}, ${day(last.at)}` : s.fixedSince ? 'ждёт проверки исправления' : 'ждёт исправления';
+      const result = last ? `${(last.checkError ? 'проверка не сработала' : CHECK[last.outcome]) ?? esc(last.outcome)} на сборке ${esc((last.build ?? '?').slice(0, 7))}, ${day(last.at)}` : s.fixedSince ? 'ждёт проверки исправления' : 'ждёт исправления';
       const tone = last?.outcome === 'passed' ? 'ok' : last?.outcome === 'failed' ? 'bad' : '';
       const why = s.why && !s.repro ? `<div class="muted">${esc(s.why.slice(0, 240))}</div>` : '';
       return `<tr><td><a href="${esc(url.get(s.issue) ?? '#')}">#${esc(s.issue)}</a></td>
