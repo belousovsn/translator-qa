@@ -116,19 +116,28 @@ export function visitedUrls(streamFile) {
 /**
  * What the browser did, step by step, as Playwright code: the raw material of
  * a replay. Errors stay in, so the writer can tell a step that did not happen.
+ * `start` and `end` are in ms; `pause` is the time since the action before,
+ * the persona's thinking and looking included. All three are null in a log
+ * without times.
  */
-export function buildSteps(streamFile) {
-  const lines = [];
+export function readActions(streamFile) {
+  const actions = [];
   const calls = new Map();
   let n = 0;
+  // The browser takes calls one by one: a call sent together with others starts when the one before it ends.
+  let free = 0;
+  const time = (m) => Date.parse(m.timestamp ?? '') || null;
   for (const m of jsonLines(streamFile)) {
     for (const c of m.message?.content ?? []) {
       if (m.type === 'assistant' && c.type === 'tool_use') {
         n += 1;
-        calls.set(c.id, { n, name: c.name.replace(/^mcp__browser__browser_/, ''), input: c.input });
+        calls.set(c.id, { n, name: c.name.replace(/^mcp__browser__browser_/, ''), input: c.input, sent: time(m) });
       }
       if (m.type !== 'user' || c?.type !== 'tool_result') continue;
       const call = calls.get(c.tool_use_id);
+      const end = time(m);
+      const start = call?.sent && end ? Math.min(end, Math.max(call.sent, free)) : null;
+      if (end) free = end;
       if (!call || ['snapshot', 'take_screenshot', 'start_tracing', 'stop_tracing', 'console_messages', 'network_requests', 'network_request'].includes(call.name)) continue;
       const text = Array.isArray(c.content) ? c.content.filter((x) => x.type === 'text').map((x) => x.text).join('\n') : String(c.content ?? '');
       const code = text.match(/### Ran Playwright code\s*\n```js\n([\s\S]*?)\n```/)?.[1];
@@ -136,11 +145,18 @@ export function buildSteps(streamFile) {
       const url = text.match(/Page URL: (\S+)/)?.[1];
       const snap = text.match(/\[Snapshot\]\(([^)]+)\)/)?.[1];
       const result = text.match(/### Result\s*\n([\s\S]*?)(?:\n###|$)/)?.[1]?.trim();
-      lines.push(`#${call.n} ${code ? clip(code, 1500) : `${call.name} ${clip(JSON.stringify(call.input), 600)}`}`);
+      const before = actions.at(-1)?.end;
+      const pause = start != null && before != null ? start - before : null;
+      const lines = [];
+      lines.push(`#${call.n} ${pause != null ? `[пауза ${(pause / 1000).toFixed(1)} с] ` : ''}${code ? clip(code, 1500) : `${call.name} ${clip(JSON.stringify(call.input), 600)}`}`);
       if (error) lines.push(`   не вышло: ${clip(error.trim().replace(/\s+/g, ' '), 300)}`);
       if (result && call.name !== 'navigate') lines.push(`   ответ: ${clip(result.replace(/\s+/g, ' '), 300)}`);
       if (url) lines.push(`   страница: ${url}${snap ? `, снимок ${snap}` : ''}`);
+      actions.push({ n: call.n, start, end: start != null ? end : null, pause, text: lines.join('\n') });
     }
   }
-  return lines.join('\n');
+  return actions;
 }
+
+/** The same as the text of steps.md, which the writer of a scenario reads. */
+export const buildSteps = (actions) => actions.map((a) => a.text).join('\n');

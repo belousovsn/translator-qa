@@ -129,6 +129,7 @@ const pct = (s) => `${Math.round(s * 100)}%`;
  *   run  — under `threshold` of the 5-hour window used, or nothing reported
  *   wait — over it or rejected, and the window resets within 6 hours
  *   skip — the week is nearly spent, or the reset is days away
+ * `until` (seconds) is when to ask again; a skip has it when the reset is known.
  */
 export function decide(probe, { threshold = 0.5, weekly = 0.9, now = Date.now() / 1000 } = {}) {
   const info = probe.info;
@@ -150,11 +151,11 @@ export function decide(probe, { threshold = 0.5, weekly = 0.9, now = Date.now() 
     .join(', ');
 
   if (weekShare != null && weekShare >= weekly) {
-    return { action: 'skip', reason: `недельный лимит почти выбран, ${reason}`, info };
+    return { action: 'skip', until: week.resetsAt, reason: `недельный лимит почти выбран, ${reason}`, info };
   }
   const busy = info.status === 'rejected' || (share != null && share >= threshold);
   if (!busy) return { action: 'run', reason, info };
   const resetIn = resetsAt ? resetsAt - now : null;
   if (resetIn != null && resetIn <= 6 * HOUR) return { action: 'wait', until: resetsAt + 300, reason, info };
-  return { action: 'skip', reason: `лимит сбросится нескоро, похоже на недельный, ${reason}`, info };
+  return { action: 'skip', until: resetsAt, reason: `лимит сбросится нескоро, похоже на недельный, ${reason}`, info };
 }

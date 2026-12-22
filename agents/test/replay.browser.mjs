@@ -15,7 +15,9 @@ const html = `<!doctype html><html lang="ru"><meta name="viewport" content="widt
 <div style="position:fixed;left:0;top:290px;width:200px;height:80px;background:#fff"></div>
 <p>Сохранено</p><button onclick="setTimeout(()=>{late.hidden=false},700)">Поздно</button><p id="late" hidden>Ошибка сохранения</p>
 <button onclick="fetch('/boom')">Сеть</button><button onclick="fetch('/api/cards/save',{method:'POST'})">Сохранить</button><button onclick="toast.hidden=false;setTimeout(()=>{toast.hidden=true},600)">Плашка</button><p id="toast" hidden>Мелькнула</p>
-<button onclick="hint.hidden=false">Подсказать</button><div id="hint" hidden style="position:fixed;inset:0;background:#eee"><button onclick="hint.hidden=true">Понятно</button></div><iframe src="/game" width="200" height="60"></iframe></body></html>`;
+<button onclick="hint.hidden=false">Подсказать</button><div id="hint" hidden style="position:fixed;inset:0;background:#eee"><button onclick="hint.hidden=true">Понятно</button></div><iframe id="game" src="/game" width="200" height="60"></iframe><iframe id="other" src="OTHER" width="200" height="60"></iframe>
+<b id="slowNumber">0</b><b id="zero">0</b><button id="fresh" onclick="kept=Date.now()">Обновить</button><button onclick="stale.hidden=Date.now()-kept<3000">Проверить</button><p id="stale" hidden>Ответ устарел</p>
+<script>let kept = 0; setTimeout(() => { slowNumber.textContent = '49 карточек'; }, 1500);</script></body></html>`;
 // A small app with accounts: cards live here, "Сохранить" adds one unless it is already there.
 const card = (id, word, translation, origin, created_at) => ({ id, target_word: word, source_word: translation, origin, created_at });
 const since = '2026-12-19T20:57:27.843Z';
@@ -40,23 +42,26 @@ const server = http.createServer((q, r) => {
   if (/^\/(api|auth)\//.test(q.url)) return api(q, r);
   const type = { 'content-type': 'text/html; charset=utf-8' };
   r.writeHead({ '/boom': 500, '/limit': 429, '/down': 503 }[q.url] ?? 200, type);
-  r.end(q.url === '/game' ? '<button onclick="this.textContent=\'Идёт\'">Старт</button>' : html);
+  // The same server under another name is another site for the browser, as the games are.
+  r.end(q.url === '/game' ? '<button onclick="this.textContent=\'Идёт\'">Старт</button>' : html.replace('OTHER', `http://localhost:${server.address().port}/game`));
 });
 await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
 const baseUrl = `http://127.0.0.1:${server.address().port}`;
 process.env.TEST_BASE_URL = baseUrl;
 const persona = { id: 'p', device: 'Pixel 7', locale: 'ru-RU', browser: process.env.BROWSER ?? 'chromium' };
-const outDir = mkdtempSync(path.join(tmpdir(), 'qa-play-'));
-const is = async (want, check, steps = [], secrets = {}, dismiss) => {
+const own = () => mkdtempSync(path.join(tmpdir(), 'qa-play-'));
+const outDir = own();
+const is = async (want, check, steps = [], secrets = {}, dismiss, dir = outDir) => {
   const scenario = { ...(dismiss ? { dismiss } : {}), steps: [{ do: 'goto', url: '/' }, ...steps], check: { expect: 'x', settle: 200, timeout: 1500, ...check } };
   assert.deepEqual(validateScenario(scenario, baseUrl), []);
-  const r = await playScenario({ scenario, persona, baseUrl, secrets, outDir });
+  const r = await playScenario({ scenario, persona, baseUrl, secrets, outDir: dir });
   assert.equal(r.outcome, want, `${JSON.stringify(check)}: ${JSON.stringify(r)}`);
   return r;
 };
 const button = (name, extra = {}) => ({ role: 'button', name, ...extra });
 const click = (name, extra = {}) => ({ do: 'click', on: button(name), ...extra });
-try {
+// Three groups that share nothing but the server run side by side: the screen, the checks that cannot look, the accounts.
+const screen = async () => {
   await is('passed', { text: { on: { css: '#n' }, contains: '4' } }, [click('Добавить')]);
   const f = await is('failed', { text: { on: { css: '#n' }, contains: '9' } }, [click('Добавить')]);
   assert.equal(f.actual, 'текст «4»');
@@ -82,13 +87,66 @@ try {
   const n = 'Number(document.querySelector("#n").textContent)';
   await is('passed', { eval: `({ ok: ${n} === vars.before + 1, actual: vars })` }, [{ do: 'remember', as: 'before', eval: n }, click('Добавить')]);
   await is('broken', { eval: 'document.querySelector("#nope").textContent === "1"' });
-  await is('passed', { visible: button('Идёт', { frame: 'iframe' }) }, [{ do: 'click', on: button('Старт', { frame: 'iframe' }) }]);
-  await is('passed', { eval: 'document.querySelector("#email").value === "a@b.c"' }, [{ do: 'fill', on: { css: '#email' }, text: 'QA_FRESH_EMAIL' }], { QA_FRESH_EMAIL: 'a@b.c' });
-  assert.equal((await is('broken', { responds: true }, [click('Нет такой', { timeout: 500 })])).step, 2);
-  await is('passed', { responds: true }, [click('Нет такой', { timeout: 500, optional: true }), { do: 'reload' }, { do: 'offline' }, { do: 'online' }, { do: 'newTab', url: '/' }, { do: 'closeTab' }]);
-  await is('blocked', { visible: { text: 'нет' } }, [{ do: 'goto', url: '/limit' }]);
-  await is('blocked', { responds: true }, [{ do: 'goto', url: '/down' }]);
 
+};
+
+const blindChecks = async () => {
+  // Independent of each other: two browsers at a time, each play with its own folder.
+  const jobs = [];
+  const also = (want, check, steps = [], more = () => {}) => jobs.push(async () => more(await is(want, check, steps, {}, undefined, own())));
+
+  // A check that could not look is an error of the check, not the bug (#968, #970).
+  const cannot = (check, why) =>
+    also('broken', check, [], (r) => {
+      assert.deepEqual([r.checkError, r.step, r.actual], [true, null, null]);
+      assert.match(r.error, why);
+    });
+  // Scenarios saved earlier are not validated again, so the player has to notice by itself.
+  const saved = (want, expr, why) =>
+    jobs.push(async () => {
+      const r = await playScenario({ scenario: { steps: [{ do: 'goto', url: '/' }], check: { expect: 'x', settle: 200, timeout: 600, eval: expr } }, persona, baseUrl, outDir: own() });
+      assert.equal(r.outcome, want, JSON.stringify(r));
+      if (why) assert.match(r.error, why);
+    });
+  const inFrame = (id, read) => `(() => { try { return { ok: document.querySelector('${id}').${read}.querySelectorAll('nav').length > 0 }; } catch (e) { return { ok: false, actual: 'нет доступа к фрейму' }; } })()`;
+  for (const read of ['contentDocument', 'contentWindow.document']) {
+    saved('broken', inFrame('#other', read), /документ фрейма с другого адреса/);
+    saved('failed', inFrame('#game', read));
+  }
+  also('failed', { frame: 'localhost', eval: "document.querySelectorAll('nav').length > 0" });
+  cannot({ eval: '({ error: "ссылка не найдена" })' }, /ссылка не найдена/);
+  for (const nothing of ['undefined', '0', '({ ok: null, actual: 0 })']) cannot({ eval: nothing }, /должно вернуть true или false/);
+  cannot({ text: { on: { css: '#nope' }, contains: '1' } }, /нет на странице/);
+  cannot({ inViewport: { css: '#nope' } }, /нет на странице/);
+  also('failed', { visible: { css: '#nope' } });
+
+  // A number that has not come yet is waited for; one that never comes fails the step.
+  const total = (id, extra = {}) => [{ do: 'remember', as: 'total', eval: `parseInt(document.querySelector('${id}').textContent, 10)`, ...extra }];
+  also('passed', { eval: 'vars.total === 49' }, total('#slowNumber'));
+  for (const [id, got] of [['#zero', /получилось 0\. Если ноль здесь верный/], ['#other', /получилось (null|NaN)/]]) {
+    also('broken', { eval: 'vars.total === 49' }, total(id, { timeout: 600 }), (r) => {
+      assert.equal(r.step, 2);
+      assert.match(r.error, got);
+    });
+  }
+  also('passed', { eval: 'vars.total === 0' }, total('#zero', { zeroOk: true }));
+
+  // The app keeps an answer for a while (#971): only a slow play sees it go stale.
+  const stale = [{ hidden: { text: 'Ответ устарел' } }, (pause) => [click('Обновить'), click('Проверить', pause)]];
+  also('passed', stale[0], stale[1]({}));
+  also('failed', stale[0], stale[1]({ pause: 4000 }), (r) => {
+    // What the play ran on is kept with the result.
+    assert.match(r.env.browser, new RegExp(`^${persona.browser} \\d`));
+    assert.ok(r.env.fonts === null || r.env.fonts.length > 0);
+  });
+  await Promise.all([1, 2].map(async () => {
+    while (jobs.length) await jobs.shift()();
+  }));
+
+};
+
+const accounts = async () => {
+  const outDir = own();
   // Saving twice (#949): the card left by an earlier run hides the bug until it is deleted.
   const secrets = { QA_VETERAN_EMAIL: 'a', QA_VETERAN_PASSWORD: 'b' };
   const account = 'QA_VETERAN';
@@ -130,6 +188,10 @@ try {
   cards = [...old];
   assert.equal((await save([del('տուն', 'дом')])).outcome, 'failed');
   assert.equal((await save([del('տուն', 'дом')], { secrets: {} })).outcome, 'blocked');
+};
+
+try {
+  await Promise.all([screen(), blindChecks(), accounts()]);
 } finally {
   server.close();
 }
