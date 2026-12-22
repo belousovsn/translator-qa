@@ -229,6 +229,31 @@ assert.equal(r[0].outcome, 'env-changed');
 assert.match(describeChecks(r, { release: true }).join('\n'), /0 из 1 чисто, ещё 1 не видно, но у раннера поменялись/);
 assert.ok(loadRepro(dir, 948).verified);
 
+// A bug proved fixed and then reopened starts over: the next fix is checked and told again.
+gh.columns.set(948, 'Backlog');
+assert.deepEqual(await check(at(later * 4 + 1), 'g2', []), []);
+assert.deepEqual([loadRepro(dir, 948).verified, loadRepro(dir, 948).fixedSince], [null, null]);
+gh.columns.set(948, 'On test');
+assert.deepEqual(await check(at(later * 4 + 2), 'g2', []), [], 'just moved: the deploy may still be running');
+let count = gh.comments.length;
+r = await check(at(later * 4 + 2 + GRACE_MS), 'g3', [on(env2, passed), on(env2, passed)]);
+assert.deepEqual([r[0].issue, r[0].outcome, r[0].news], [948, 'passed', true]);
+assert.equal(gh.comments.length, count + 1);
+assert.ok(loadRepro(dir, 948).verified);
+// The same for a closed issue, and a second fix that did not work is said again.
+gh.columns.clear();
+gh.issues.set(948, { state: 'closed', state_reason: 'completed' });
+assert.deepEqual(await check(at(later * 4 + GRACE_MS * 2), 'g4', []), [], 'closed after the check: still fixed');
+assert.ok(loadRepro(dir, 948).verified);
+gh.issues.clear();
+await check(at(later * 4 + GRACE_MS * 3), 'g5', []);
+assert.equal(loadRepro(dir, 948).verified, null);
+gh.columns.set(948, 'On test');
+await check(at(later * 4 + GRACE_MS * 4), 'g5', []);
+r = await check(at(later * 4 + GRACE_MS * 5), 'g5', [on(env2, failed)]);
+assert.deepEqual([r[0].outcome, r[0].news], ['failed', true]);
+gh.columns.clear();
+
 // Scenarios written before the environment was kept say so.
 rmSync(envFile(949));
 gh.columns.set(949, 'On test');

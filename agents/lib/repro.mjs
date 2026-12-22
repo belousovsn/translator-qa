@@ -474,10 +474,10 @@ export async function checkFixes({ dataDir, gh, build, personas, play, baseUrl, 
   if (only) todo = usable.filter((s) => only.includes(s.issue));
   else if (mode === 'release') todo = usable.filter((s) => s.verified);
   else {
-    const open = usable.filter((s) => !s.verified);
-    if (!open.length || !gh?.configured) return [];
-    await refreshFixed({ dataDir, gh, states: open, now, log });
-    todo = open.filter((s) => isDue(s, { build, now }));
+    if (!usable.length || !gh?.configured) return [];
+    // The proved ones too: a reopened issue has to lose its proof.
+    await refreshFixed({ dataDir, gh, states: usable, now, log });
+    todo = usable.filter((s) => isDue(s, { build, now }));
   }
   if (defer) todo = todo.filter((s) => !defer.has(s.issue));
   const out = [];
@@ -529,7 +529,8 @@ export async function checkFixes({ dataDir, gh, build, personas, play, baseUrl, 
       ...(environment ? { environment } : {}),
       ...(outcome === 'passed' && !env ? { envUnknown: true } : {}),
     };
-    const before = state.checks.at(-1);
+    // A check from before the issue was reopened is about an earlier fix.
+    const before = state.checks.filter((c) => !state.fixedSince || c.at >= state.fixedSince).at(-1);
     state.checks = [...state.checks, check].slice(-20);
     if (outcome === 'passed') state.verified = { at: check.at, build: check.build };
     // A later build cannot prove it either: here the bug may be invisible even without a fix.
