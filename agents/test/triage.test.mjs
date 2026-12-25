@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { addItem, describeKnowledge, loadKnowledge, saveKnowledge } from '../lib/knowledge.mjs';
 import { applyTriage, buildTriagePrompt, collectFindings, describeTriage, extractTriage, formatBoard, issueBody, MAX_NEW_ISSUES, scrub } from '../lib/triage.mjs';
-import { splitMessage } from '../lib/notify.mjs';
+import { knownFindings, splitMessage } from '../lib/notify.mjs';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'qa-t-'));
 const persona = (id, name) => ({ id, name, device: 'Pixel 7', locale: 'ru-RU' });
@@ -105,6 +105,35 @@ const capped = await applyTriage({
 });
 assert.equal(n, MAX_NEW_ISSUES);
 assert.equal(capped.applied.filter((a) => a.action === 'skip').length, 2);
+
+// Wrong translations go to one queue: appended to the open one, or a new one when the last is in "On test".
+{
+  const word = { lemma: 'park', pos: 'verb', lang: 'es', from: 'parque', to: 'aparcar', where: 'колода Travel', why: 'это парк' };
+  const decisions = [
+    { findings: ['guest-then-signin/F2'], action: 'content', words: [word, { lemma: 'land', from: 'tierra', to: null }], reason: 'перевод' },
+    { findings: ['hy-veteran/F3'], action: 'content', reason: 'слово не названо' },
+  ];
+  const queue = (column) => ({ number: 950, title: 'Очередь', state: 'open', column, labels: ['content-queue'], url: 'u950', body: 'x'.repeat(700) + 'конец' });
+  assert.match(formatBoard({ issues: [queue(null)], labels: [] }), /конец/, 'the queue is shown whole');
+  const calls = [];
+  const fake = {
+    getIssue: async (n) => ({ number: n, state: 'open', body: 'старое\n- [ ] прежнее' }),
+    updateIssue: async (n, patch) => (calls.push(['update', n, patch.body]), { number: n, html_url: `u${n}`, state: 'open' }),
+    createIssue: async (i) => (calls.push(['create', i.labels, i.body]), { number: 951, html_url: 'u951', state: 'open' }),
+  };
+  const run2 = (issues) => applyTriage({ answer: { decisions }, items, board: { issues, labels: ['bug', 'translation', 'content-queue'] }, gh: fake, dataDir: mkdtempSync(path.join(tmpdir(), 'qa-t4-')), pageUrl: 'https://qa' });
+  const added = await run2([queue(null)]);
+  assert.deepEqual(calls.map((c) => c.slice(0, 2)), [['update', 950], ['update', 950]]);
+  assert.match(calls[0][2], /прежнее\n- \[ \] \*\*park\*\* \(verb\), es: parque → aparcar\. Где: колода Travel\. это парк Видели: \[Лиана, 2026-11-04\]\(https:\/\/qa\/#/);
+  assert.match(calls[0][2], /\*\*land\*\* \(часть речи неизвестна\), язык неизвестен: tierra → не решено/);
+  assert.match(calls[1][2], /- \[ \] подвал на английском Видели/);
+  assert.equal(added.applied[0].source, undefined, 'no replay');
+  assert.match(describeTriage(added).join('\n'), /в очередь #950: 2/);
+  assert.deepEqual([...knownFindings(added)].sort(), ['guest-then-signin/F2', 'hy-veteran/F3']);
+  calls.length = 0;
+  await run2([queue('On test')]);
+  assert.deepEqual(calls.map((c) => c.slice(0, 2)), [['create', ['content-queue', 'bug', 'translation']], ['update', 951]]);
+}
 
 assert.equal(scrub('пароль s3cret-pass и токен eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop', ['s3cret-pass']), 'пароль «скрыто» и токен «токен скрыт»');
 assert.match(issueBody({ decision: { reason: 'r' }, items: [items[1]] }), /\*\*Что не так:\*\* лимит на первом слове/);

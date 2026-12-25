@@ -1,7 +1,8 @@
 // Third pass over a batch of runs (#747). The triage agent knows the board:
 // open issues, recently closed ones and their column. For every verified
-// finding of the batch it decides one of three things: file a new issue, it is
-// already issue #N, or it is not worth an issue. The same problem seen by
+// finding of the batch it decides one of four things: file a new issue, it is
+// already issue #N, it is a wrong translation for the content queue, or it is not
+// worth an issue. The same problem seen by
 // several personas becomes one decision. The runner then acts on the answer:
 // it files the issues and records every decision, so the personas treat filed
 // problems as known and Sergey sees on the page why each finding went where it went.
@@ -15,7 +16,16 @@ import { addItem, decisionFor, loadKnowledge, saveKnowledge } from './knowledge.
 import { anchor } from './site.mjs';
 import { isShown, mergeFindings } from './verify.mjs';
 
-export const ACTIONS = { create: 'новая задача', duplicate: 'уже есть', skip: 'не заводить' };
+export const ACTIONS = { create: 'новая задача', duplicate: 'уже есть', content: 'в очередь переводов', skip: 'не заводить' };
+/**
+ * Wrong translations do not become issues one by one. They are collected in the body of one open
+ * issue with this label, and a scheduled Claude Code task corrects the whole list in one release
+ * (Translator-app, translator/docs/CONTENT_FIXES.md). A queue in "On test" is already being
+ * released, so the next finding opens a new one.
+ */
+export const CONTENT_QUEUE_LABEL = 'content-queue';
+export const isContentQueue = (i) => (i.labels ?? []).includes(CONTENT_QUEUE_LABEL);
+export const openQueue = (issues) => issues.filter((i) => isContentQueue(i) && i.state === 'open' && i.column !== 'On test').sort((a, b) => b.number - a.number)[0] ?? null;
 /** At most this many new issues per batch; the rest waits for Sergey on the page. */
 export const MAX_NEW_ISSUES = 5;
 const KEEP_TRIAGES = 10;
@@ -99,7 +109,7 @@ export function formatBoard(board) {
     .sort((a, b) => b.number - a.number)
     .map((i) => {
       const state = i.state === 'closed' ? `закрыта${i.stateReason === 'not_planned' ? ' (не будем делать)' : ''} ${i.closedAt?.slice(0, 10) ?? ''}`.trim() : 'открыта';
-      return `## #${i.number} · ${state}${i.column ? ` · ${i.column}` : ''}${i.labels.length ? ` · ${i.labels.join(', ')}` : ''}\n${i.title}\n${oneLine(i.body, 600)}\n`;
+      return `## #${i.number} · ${state}${i.column ? ` · ${i.column}` : ''}${i.labels.length ? ` · ${i.labels.join(', ')}` : ''}\n${i.title}\n${isContentQueue(i) ? i.body.trim() : oneLine(i.body, 600)}\n`;
     });
   return `${head.join('\n')}\n${blocks.join('\n')}`;
 }
@@ -171,6 +181,7 @@ ${describePastDecisions(k)}
 
 - "duplicate" — на доске уже есть задача про эту же проблему, открытая или в колонке «On test». Совпадение по сути, а не по словам: одна и та же ошибка на одном экране, даже если описана иначе. Если проблема входит в более широкую открытую задачу, которая её явно покрывает, это тоже "duplicate". Укажи её номер в "issue". Если задача в «On test», а проблема на стенде всё ещё видна, поставь "stillVisible": true.
 - "create" — проблема настоящая и её нет на доске. Закрытая задача про то же самое, а проблема снова видна: это "create", и в "problem" напиши «Вернулось после #N».
+- "content" — ошибка в содержании, а не в работе приложения: неверный перевод слова, не та часть речи, не то значение, неверная транслитерация, пример не про то слово. Такие ошибки не становятся отдельными задачами: раннер допишет их в общую очередь, задачу с ярлыком ${CONTENT_QUEUE_LABEL}. Для каждого слова дай запись в "words". Если это же слово с этой же ошибкой уже записано в задаче с ярлыком ${CONTENT_QUEUE_LABEL}, это "duplicate" с её номером; если та задача в «On test» и ошибка всё ещё видна, поставь "stillVisible": true. Непереведённая строка интерфейса, пропавший перевод или звук сюда не относятся, это "create".
 - "skip" — задача не нужна. Причины: так задумано (см. решения «норма» и описания задач на доске); проблему вызвало само тестирование, а не приложение (подменённые часы, мок игр, общий IP стенда, тестовые аккаунты); находка слишком расплывчатая, чтобы её исправить; совпадает с прошлой ошибкой агентов.
 
 Находки разных персонажей про одну проблему объедини в одно решение: перечисли все их ключи в "findings".
@@ -181,6 +192,8 @@ ${describePastDecisions(k)}
 - "title" — по-русски, суть проблемы словами пользователя, до 90 знаков, без слов «баг» и «QA».
 - "problem" — что не так, одним-тремя предложениями. "expected" — что должно быть. Без вводных слов.
 - "labels" — тип и область, только из этого списка: ${labels.join(', ')}. Обычно "bug" и одна область.
+
+Для "content" поле "words" — список: "lemma" (английское слово), "pos" (часть речи по-английски: noun, verb, adjective…), "lang" (код языка с ошибкой), "from" (что показано), "to" (как правильно; null, если не уверен), "where" (колода или экран), "why" (что не так, одно предложение). Не догадывайся: чего не видно в находке, то null.
 
 "reason" — одно предложение: почему такое действие. Для "duplicate" — чем совпадает, для "skip" — почему не нужна задача.
 
@@ -193,6 +206,7 @@ ${START}
   "decisions": [
     { "findings": ["novice-ru-phone/F2", "hy-veteran/F3"], "action": "create", "title": "Подвал на английском при русском интерфейсе", "problem": "…", "expected": "…", "labels": ["bug", "UI"], "reason": "…" },
     { "findings": ["shared-laptop/F1"], "action": "duplicate", "issue": 812, "stillVisible": false, "reason": "…" },
+    { "findings": ["games-fan/F2"], "action": "content", "words": [{ "lemma": "park", "pos": "verb", "lang": "es", "from": "parque", "to": "aparcar", "where": "колода Travel & Transport", "why": "parque это парк, а не парковать" }], "reason": "…" },
     { "findings": ["hy-veteran/F1"], "action": "skip", "reason": "…" }
   ]
 }
@@ -283,6 +297,49 @@ export function issueBody({ decision, items, pageUrl }) {
     .join('\n');
 }
 
+/** The lines a decision adds to the content queue: one per word, or the finding itself when no word was named. */
+export function queueLines({ decision, items, pageUrl }) {
+  const links = items.map(({ run, finding: f }) => {
+    const link = findingLink(pageUrl, run, f.id);
+    const seen = `${run.persona.name}, ${(run.meta?.startedAt ?? '').slice(0, 10)}`;
+    return link ? `[${seen}](${link})` : seen;
+  }).join('; ');
+  const words = (Array.isArray(decision.words) ? decision.words : []).filter((w) => w?.lemma || w?.from);
+  if (!words.length) return [`- [ ] ${oneLine(items[0].finding.observed, 300)} Видели: ${links}`];
+  return words.map((w) => {
+    const head = `**${oneLine(w.lemma ?? '?', 60)}** (${oneLine(w.pos ?? 'часть речи неизвестна', 30)}), ${oneLine(w.lang ?? 'язык неизвестен', 20)}: ${oneLine(w.from ?? '?', 80)} → ${oneLine(w.to ?? 'не решено', 80)}`;
+    return `- [ ] ${head}.${w.where ? ` Где: ${oneLine(w.where, 120)}.` : ''}${w.why ? ` ${oneLine(w.why, 200)}` : ''} Видели: ${links}`;
+  });
+}
+
+const QUEUE_HEAD = [
+  'Сюда разборщик QA-агентов дописывает ошибки в переводах. Отдельные задачи на них не заводятся.',
+  '',
+  'Как исправлять: `translator/docs/CONTENT_FIXES.md`. Весь список уходит одним релизом `translation-fix`. Когда задача в «On test», новые ошибки идут в следующую очередь.',
+  '',
+].join('\n');
+
+/** Appends to the open queue, reading its body again first, or opens a new queue. */
+async function addToQueue({ gh, board, lines, labels }) {
+  const open = openQueue(board.issues);
+  if (open) {
+    const now = await gh.getIssue(open.number);
+    if (now.state === 'open') {
+      const out = await gh.updateIssue(open.number, { body: `${(now.body ?? '').trimEnd()}\n${lines.join('\n')}\n` });
+      return { number: out.number, url: out.html_url, state: out.state };
+    }
+  }
+  const out = await gh.createIssue({
+    title: 'Очередь правок в переводах',
+    body: `${QUEUE_HEAD}\n${lines.join('\n')}\n`,
+    labels: [CONTENT_QUEUE_LABEL, ...['bug', 'translation'].filter((l) => labels.has(l))],
+  });
+  const issue = { number: out.number, url: out.html_url, state: out.state };
+  // Later decisions of the same batch go to the queue that was just opened.
+  board.issues = [...board.issues.filter((i) => i !== open), { ...issue, title: 'Очередь правок в переводах', column: null, labels: [CONTENT_QUEUE_LABEL], body: '' }];
+  return issue;
+}
+
 /**
  * Acts on the agent's answer: files issues, records every decision. Returns
  * what happened, one entry per decision, for the page and Telegram.
@@ -330,7 +387,16 @@ export async function applyTriage({ answer, items, board, gh, dataDir, pageUrl, 
         }
       }
     }
-    if (!['create', 'duplicate', 'skip'].includes(action)) continue;
+    if (action === 'content') {
+      try {
+        const lines = queueLines({ decision: d, items: group, pageUrl }).map((l) => scrub(l, secrets));
+        issue = await addToQueue({ gh, board, lines, labels });
+      } catch (e) {
+        applied.push({ action: 'error', findings: group.map((i) => i.key), reason: `очередь переводов не дополнилась: ${e.message}` });
+        continue;
+      }
+    }
+    if (!['create', 'duplicate', 'content', 'skip'].includes(action)) continue;
     for (const i of group) {
       addItem(k, {
         kind: action === 'skip' ? 'skipped' : 'issue',
@@ -409,6 +475,9 @@ export function describeTriage(t) {
   if (!t.applied?.length && !t.left?.length) return [];
   const lines = ['', 'Разбор по доске:'];
   for (const a of t.applied.filter((x) => x.action === 'create')) lines.push(`• новая #${a.issue.number}: ${a.title}\n  ${a.issue.url}`);
+  const queued = new Map();
+  for (const a of t.applied.filter((x) => x.action === 'content')) queued.set(a.issue.number, { url: a.issue.url, n: (queued.get(a.issue.number)?.n ?? 0) + (a.findings?.length || 1) });
+  for (const [n, q] of queued) lines.push(`• ошибки перевода, в очередь #${n}: ${q.n}\n  ${q.url}`);
   const dups = t.applied.filter((x) => x.action === 'duplicate');
   // A fix in "On test" that did not work gets its own line; plain repeats share one.
   for (const a of dups.filter((x) => x.stillVisible)) lines.push(`• #${a.issue.number} в On test, но на стенде всё ещё видно: ${a.title ?? ''}${a.issue.url ? `\n  ${a.issue.url}` : ''}`);

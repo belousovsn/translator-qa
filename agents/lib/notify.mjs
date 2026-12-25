@@ -46,7 +46,7 @@ const ORDER = { high: 0, medium: 1, low: 2 };
  * verifier, worst first, each with where it happened and a link to it on the page.
  */
 /**
- * Findings the triage tied to an issue already on the board. They are not
+ * Findings the triage tied to an issue already on the board, or put into the content queue. They are not
  * listed one by one: the triage block names the issues in one line. A finding
  * on an issue in "On test" that is still visible stays, because it says the fix
  * did not work.
@@ -54,7 +54,7 @@ const ORDER = { high: 0, medium: 1, low: 2 };
 export function knownFindings(triage) {
   const keys = new Set();
   for (const a of triage?.applied ?? []) {
-    if (a.action === 'duplicate' && !a.stillVisible) for (const f of a.findings ?? []) keys.add(f);
+    if (a.action === 'content' || (a.action === 'duplicate' && !a.stillVisible)) for (const f of a.findings ?? []) keys.add(f);
   }
   return keys;
 }
