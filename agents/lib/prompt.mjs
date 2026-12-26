@@ -111,6 +111,39 @@ export function extractReport(text) {
   try {
     return JSON.parse(raw);
   } catch {
-    return null;
+    // One stray quote used to cost the whole run: «дом (здание)"» on 26.12.2026.
+    try {
+      return JSON.parse(escapeStrayQuotes(raw));
+    } catch {
+      return null;
+    }
   }
+}
+
+/**
+ * Escapes the quotes a model left bare inside a string. A quote closes its string only when
+ * JSON goes on after it: a colon, a closing bracket, the end, or a comma and the next value.
+ */
+export function escapeStrayQuotes(raw) {
+  const closes = /^\s*(?:[:}\]]|$|,\s*(?:["{[\d-]|true\b|false\b|null\b))/;
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw[i];
+    if (inString && c === '\\') {
+      out += c + (raw[i + 1] ?? '');
+      i += 1;
+    } else if (c !== '"') {
+      out += c;
+    } else if (!inString) {
+      inString = true;
+      out += c;
+    } else if (closes.test(raw.slice(i + 1))) {
+      inString = false;
+      out += c;
+    } else {
+      out += '\\"';
+    }
+  }
+  return out;
 }
