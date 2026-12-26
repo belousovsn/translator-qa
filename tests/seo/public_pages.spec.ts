@@ -1,44 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
 
-const productionStudyLanguages = [
-    ['hy', 'Armenian'],
-    ['el', 'Greek'],
-    ['ru', 'Russian'],
-    ['es', 'Spanish'],
-    ['ja', 'Japanese'],
-    ['de', 'German'],
-    ['fr', 'French'],
-    ['it', 'Italian'],
-    ['pt', 'Portuguese'],
-    ['hr', 'Croatian'],
-    ['tr', 'Turkish'],
-    ['uk', 'Ukrainian'],
-    ['sr', 'Serbian'],
-    ['ar', 'Arabic'],
-    ['zh', 'Chinese'],
-    ['ko', 'Korean'],
-] as const
-
-const languageSettings = {
-    SUPABASE_URL: 'https://example.supabase.co',
-    SUPABASE_KEY: 'test-anon-key',
-    enabledLanguages: ['en', ...productionStudyLanguages.map(([code]) => code)],
-    languages: productionStudyLanguages.slice(6).map(([code, englishName], index) => ({
-        code,
-        englishName,
-        nativeName: englishName,
-        shortLabel: code.toUpperCase(),
-        glyph: code.toUpperCase(),
-        apiCode: code,
-        dbCodes: [code],
-        scriptSource: '',
-        supportsTransliteration: false,
-        textDirection: code === 'ar' ? 'rtl' : 'ltr',
-        locale: code,
-        sortOrder: 100 + index,
-    })),
-}
-
 const publicRoutes = [
     '/',
     '/languages/',
@@ -215,51 +176,65 @@ test.describe('public SEO surface', () => {
         }
     })
 
-    test('shared deck pages reflect and preserve every production study language', async ({ page }) => {
-        test.setTimeout(90_000)
-        await page.route('**/api/settings', (route) => route.fulfill({ json: languageSettings }))
-        await page.goto('/decks/travel-vocabulary/', { waitUntil: 'domcontentloaded' })
+    // One language on every public page: the last one the visitor showed interest in.
+    test('a language page sets the language of the pages after it', async ({ page }) => {
+        await page.goto('/learn/english-russian/', { waitUntil: 'domcontentloaded' })
+        await page.getByRole('link', { name: 'Explore topic word packs' }).click()
+        await expect(page).toHaveURL(/\/decks\/$/)
+        await expect(page.getByRole('combobox', { name: 'Language', exact: true })).toHaveValue('ru')
 
-        const labels = page.locator('[data-study-language]')
-        const labelCount = await labels.count()
-        expect(labelCount).toBeGreaterThan(0)
+        await page.locator('main a[href="/decks/travel-vocabulary/"]').click()
+        await expect(page.getByRole('combobox', { name: 'Language', exact: true })).toHaveValue('ru')
+        await expect(page.locator('[data-pack-lang="ru"]').first()).toBeVisible()
+        await expect(page.locator('[data-pack-lang="hy"]').first()).toBeHidden()
 
-        for (const [code, name] of productionStudyLanguages) {
-            await page.evaluate((nextCode) => localStorage.setItem('mainLang', nextCode), code)
-            await page.reload({ waitUntil: 'domcontentloaded' })
-            await expect(labels).toHaveText(Array(labelCount).fill(name))
-        }
-
-        // The deck CTA opens the Translator: topic packs left the Library when
-        // they moved behind the pump bar (#392), and a deck is added from the
-        // Decks page the app opens on its own.
-        const appCta = page.getByRole('link', { name: 'Start learning in MemDecks' })
-        await expect(appCta).toHaveAttribute('href', /view=translator/)
-        await expect(appCta).not.toHaveAttribute('href', /study=/)
+        // The label names the language, so following the link chooses it in the app.
+        await expect(page.getByRole('link', { name: 'Learn Russian in MemDecks' })).toHaveAttribute('href', /view=translator.*study=ru.*switch=1/)
+        // A newcomer has no language in the app yet, so the shared link passes this one on.
+        await expect(page.getByRole('link', { name: 'Play now' })).toHaveAttribute('href', /study=ru/)
+        expect(await page.evaluate(() => localStorage.getItem('mainLang'))).toBeNull()
+        await expect(page).toHaveURL(/\/decks\/travel-vocabulary\/$/)
     })
 
-    test('selected-language copy follows app changes across tabs and browser history', async ({ page, context }) => {
-        await context.route('**/api/settings', (route) => route.fulfill({ json: languageSettings }))
+    test('a language picked on a deck page stays on the next one and leaves the app alone', async ({ page }) => {
         await page.goto('/decks/travel-vocabulary/', { waitUntil: 'domcontentloaded' })
+        await page.evaluate(() => localStorage.setItem('mainLang', 'el'))
+        await page.reload({ waitUntil: 'domcontentloaded' })
+        await expect(page.getByRole('combobox', { name: 'Language', exact: true })).toHaveValue('el')
+
+        await page.getByRole('combobox', { name: 'Language', exact: true }).selectOption('es')
+        await expect(page.getByRole('combobox', { name: 'Translation', exact: true })).toHaveValue('es')
+        await page.locator('main a[href="/decks/food-vocabulary/"]').click()
+        await expect(page.locator('[data-pack-lang="es"]').first()).toBeVisible()
+        await expect(page.getByRole('link', { name: 'Play now' })).not.toHaveAttribute('href', /study=/)
+        expect(await page.evaluate(() => localStorage.getItem('mainLang'))).toBe('el')
+
+        // A language chosen in the app later is the newer choice.
         await page.evaluate(() => localStorage.setItem('mainLang', 'fr'))
         await page.reload({ waitUntil: 'domcontentloaded' })
+        await expect(page.getByRole('combobox', { name: 'Language', exact: true })).toHaveValue('fr')
+    })
 
-        const deckLabels = page.locator('[data-study-language]')
-        await expect(deckLabels).toHaveText(Array(await deckLabels.count()).fill('French'))
+    test('a visitor from search sees the language of a deck and is not taken to have chosen it', async ({ page }) => {
+        await page.goto('/ru/decks/travel-vocabulary/', { waitUntil: 'domcontentloaded' })
+        await expect(page.getByRole('combobox', { name: 'Язык', exact: true })).toHaveValue('hy')
+        await expect(page.getByRole('link', { name: 'Начать учить в MemDecks' })).not.toHaveAttribute('href', /study=/)
 
-        const appPage = await context.newPage()
-        await appPage.goto('/?view=profile&study=ko', { waitUntil: 'domcontentloaded' })
-        expect(await appPage.evaluate(() => localStorage.getItem('mainLang'))).toBe('ko')
-        await expect(deckLabels).toHaveText(Array(await deckLabels.count()).fill('Korean'))
+        await page.getByRole('combobox', { name: 'Язык', exact: true }).selectOption('es')
+        await expect(page.getByRole('link', { name: 'Учить испанский в MemDecks' })).toHaveAttribute('href', /study=es.*base=ru.*switch=1/)
+    })
 
-        await page.goto('/languages/', { waitUntil: 'domcontentloaded' })
-        await expect(page.locator('[data-study-language]')).toHaveText('Korean')
-        await page.evaluate(() => localStorage.setItem('mainLang', 'ar'))
+    test('the shared language follows other tabs and browser history', async ({ page, context }) => {
+        await page.goto('/decks/', { waitUntil: 'domcontentloaded' })
+        const other = await context.newPage()
+        await other.goto('/tools/greek-keyboard/', { waitUntil: 'domcontentloaded' })
+        await expect(page.getByRole('combobox', { name: 'Language', exact: true })).toHaveValue('el')
+        await other.close()
+
+        await page.goto('/games/', { waitUntil: 'domcontentloaded' })
+        await page.getByRole('combobox', { name: 'Language', exact: true }).selectOption('ja')
         await page.goBack({ waitUntil: 'domcontentloaded' })
-        await expect(page.locator('[data-study-language]')).toHaveText(
-            Array(await page.locator('[data-study-language]').count()).fill('Arabic'),
-        )
-        await appPage.close()
+        await expect(page.getByRole('combobox', { name: 'Language', exact: true })).toHaveValue('ja')
     })
 
     // The site grows with every SEO release, so the sitemap is not compared with a
