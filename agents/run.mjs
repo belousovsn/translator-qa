@@ -38,7 +38,7 @@ import { describeSelfcheck, gradeSelfcheck, pickPlants, plantScript, SELF_GOALS 
 import { sendTelegram, summarize } from './lib/notify.mjs';
 import { ACCOUNTS, isRunnable, loadPersonas, SECRETS_FILE } from './lib/personas.mjs';
 import { createFreshAccount, deleteFreshAccount, describeSnapshot, leftoverCards, readSecrets, snapshotAccounts, sweepFreshAccounts } from './lib/accounts.mjs';
-import { buildPrompt, extractReport } from './lib/prompt.mjs';
+import { REPORT_START, buildPrompt, extractReport } from './lib/prompt.mjs';
 import { listRuns, pendingFindings, prunableRuns, renderSite } from './lib/site.mjs';
 import { mergeFindings, verifyRun } from './lib/verify.mjs';
 import { writeGameFiles } from './lib/games.mjs';
@@ -318,6 +318,7 @@ async function runPersona(base, deploy = null, release = null, { selfcheck = fal
   const report = extractReport(r.text);
   const limited = r.rateLimits.some((x) => x.status === 'rejected');
   const status = report ? 'ok' : limited ? 'limit' : r.isError ? 'error' : 'no-report';
+  if (!report && r.text.includes(REPORT_START)) log(`${persona.id}: the report is there but is not valid JSON, see stream.jsonl`);
 
   // The trace lives in out/traces; the session log is the full list of tool calls.
   const tracesDir = path.join(runDir, 'out', 'traces');
