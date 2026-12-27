@@ -141,7 +141,7 @@ export async function tourApp(page: Page, account: SeedAccount, look: () => Prom
 }
 
 const FORWARD = /^(play|start|begin|continue|next|got it|ok|skip|let.?s|solo|easy|check|играть|начать|продолжить|далее|дальше|понятно|пропустить|проверить|поехали|старт|готово|один)/i
-const LEAVE = /(exit|quit|close|leave|back|home|menu|settings|sound|mute|full.?screen|share|invite|выйти|выход|закрыть|назад|домой|меню|настройк|звук|экран|поделиться|пригласить|×|✕|←)/i
+const LEAVE = /(exit|quit|close|leave|back|home|menu|settings|sound|mute|full.?screen|share|invite|выйти|выход|закрыть|назад|домой|к играм|to (the )?games|reading-toggle|меню|настройк|звук|экран|поделиться|пригласить|×|✕|←)/i
 
 /**
  * One step of blind play: the way forward if the screen has one, any other control if not.

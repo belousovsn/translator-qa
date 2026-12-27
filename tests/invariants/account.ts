@@ -43,7 +43,8 @@ export async function seedAccount(base: string, study: string, keep = 16): Promi
     const { user } = await admin('POST', '/test-users', { kind: 'confirmed', label: `${LABEL} ${base}-${study}` })
     const remove = async () => {
         const id = encodeURIComponent(user.id)
-        await admin('DELETE', `/test-users/${id}?confirm=${id}`)
+        // A failed cleanup must not hide what the check found; sweepAccounts deletes what is left.
+        await admin('DELETE', `/test-users/${id}?confirm=${id}`).catch((error: Error) => console.warn(error.message))
     }
     try {
         const client: SupabaseClient = createClient(settings.SUPABASE_URL, settings.SUPABASE_KEY, {

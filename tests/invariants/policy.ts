@@ -51,6 +51,9 @@ export const BY_DESIGN: Exception[] = [
     { place: 'ink-garden', rule: 'reading', where: 'slip--', why: 'tiles of characters to find by sight' },
     { place: 'ink-garden', rule: 'reading', where: 'cjk', why: 'parts of a character, and words drawn in pieces' },
     { place: 'count-up', rule: 'reading', where: 'script-toggle', why: 'a switch between kanji and kana' },
+    { place: 'paper-serenade', rule: 'reading', where: 'span.syl', why: 'a word of a song drawn in syllables, its reading stands under the whole word' },
+    { place: 'paper-serenade', rule: 'reading', where: 'words__forms', why: 'the form of the song under a word that has its reading' },
+    { place: 'paper-serenade', rule: 'reading', where: 'slip__', why: 'the note about a word: the reading stands next to the word itself' },
 ]
 
 /** Bugs filed in belousovsn/Translator-app. Remove a line when its bug is fixed: from then on the check guards the fix. */
@@ -63,6 +66,8 @@ export const FILED: Array<Exception & { issue: string }> = [
     { place: 'word-3d-print', rule: 'reading', why: 'tiles and the printer screen', issue: '#1033' },
     { place: 'count-up', rule: 'reading', why: 'number tiles', issue: '#1033' },
     { place: 'lexispy', rule: 'reading', why: 'the secret word', issue: '#1033' },
+    { place: 'paper-serenade', rule: 'reading', where: 'title > span.sung', why: 'names of songs', issue: '#1033' },
+    { place: 'paper-serenade', rule: 'reading', where: 'button.choice', why: 'answers to choose from', issue: '#1033' },
 ]
 
 const matches = (e: Exception, place: string, f: Finding) =>
