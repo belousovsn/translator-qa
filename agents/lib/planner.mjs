@@ -70,6 +70,56 @@ export function dropJobs(queueDir, jobs) {
   for (const j of jobs) rmSync(path.join(queueDir, j.file), { force: true });
 }
 
+/** A job is taken this many times before it is set aside. */
+export const MAX_ATTEMPTS = 3;
+const attemptsFile = (queueDir) => `${queueDir}-attempts.json`;
+const failedDir = (queueDir) => `${queueDir}-failed`;
+
+function readAttempts(queueDir) {
+  try {
+    return JSON.parse(readFileSync(attemptsFile(queueDir), 'utf8')) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Counts one more attempt at these jobs and returns `{ run, parked }`. A job that was taken
+ * MAX_ATTEMPTS times and is still in the queue moves to `<queue>-failed`, so it no longer stops
+ * the jobs behind it: in November 2026 one long diff crashed the worker 1263 times in 13 days.
+ * The count is written before the work, because a killed process cannot write it afterwards.
+ */
+export function takeJobs(queueDir, jobs) {
+  const old = readAttempts(queueDir);
+  const run = [];
+  const parked = [];
+  for (const j of jobs) {
+    if ((old[j.file]?.n ?? 0) < MAX_ATTEMPTS) {
+      run.push(j);
+      continue;
+    }
+    mkdirSync(failedDir(queueDir), { recursive: true });
+    renameSync(path.join(queueDir, j.file), path.join(failedDir(queueDir), j.file));
+    parked.push({ file: j.file, error: old[j.file].error ?? null });
+  }
+  const taken = new Set(run.map((j) => j.file));
+  // Jobs that left the queue leave the file too.
+  const next = {};
+  for (const f of new Set([...Object.keys(old), ...taken])) {
+    if (!existsSync(path.join(queueDir, f))) continue;
+    next[f] = { ...old[f], n: (old[f]?.n ?? 0) + (taken.has(f) ? 1 : 0) };
+  }
+  writeFileSync(attemptsFile(queueDir), JSON.stringify(next));
+  return { run, parked };
+}
+
+/** Keeps the error that stopped the worker, for the message about a job set aside. */
+export function noteFailure(queueDir, files, message) {
+  const all = readAttempts(queueDir);
+  for (const f of files) if (all[f]) all[f].error = String(message).slice(0, 200);
+  writeFileSync(attemptsFile(queueDir), JSON.stringify(all));
+}
+
 /** Keeps the combined diff within what one prompt should carry. */
 export function combineJobs(jobs, maxChars = 120_000) {
   const parts = jobs.map((j) => `# Деплой ${j.sha}\n\n${j.text.trim()}`);

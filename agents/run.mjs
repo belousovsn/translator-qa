@@ -44,7 +44,7 @@ import { mergeFindings, verifyRun } from './lib/verify.mjs';
 import { writeGameFiles } from './lib/games.mjs';
 import { describeKnowledge, github, loadKnowledge, refreshIssues } from './lib/knowledge.mjs';
 import { readSecretValues, scrub, triageBatch } from './lib/triage.mjs';
-import { combineJobs, describeFocus, dropJobs, enqueueTask, planDeploy, readManual, readQueue, readReleases, readTasks } from './lib/planner.mjs';
+import { combineJobs, describeFocus, dropJobs, enqueueTask, MAX_ATTEMPTS, noteFailure, planDeploy, readManual, readQueue, readReleases, readTasks, takeJobs } from './lib/planner.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -533,6 +533,16 @@ async function main() {
  */
 async function runQueue(personas) {
   const queueDir = QUEUE;
+  // Counts the attempt and tells about jobs that used up theirs.
+  const take = async (list) => {
+    const { run, parked } = takeJobs(queueDir, list);
+    if (!parked.length) return run;
+    const why = parked.find((p) => p.error)?.error ?? 'процесс прерывался';
+    log(`set aside after ${MAX_ATTEMPTS} attempts: ${parked.map((p) => p.file).join(', ')}, ${why}`);
+    const text = `QA-агенты: заданий отложено после ${MAX_ATTEMPTS} неудачных попыток: ${parked.length}. Они лежат в ${queueDir}-failed.\n${parked.map((p) => `• ${p.file}`).join('\n')}\nОшибка: ${why}`;
+    if (!flag('no-notify')) await sendTelegram(text).catch((e) => log(`telegram: ${e.message}`));
+    return run;
+  };
   const runnable = personas.filter(isRunnable);
   // Every task needs a model, so the first one that meets a spent limit stops
   // them all: for this worker here, for the next ones by the hold on disk.
@@ -541,6 +551,7 @@ async function runQueue(personas) {
     // Manual runs from the page go first: someone is waiting for them.
     const [manual] = readManual(queueDir);
     if (manual) {
+      if (!(await take([manual])).length) continue;
       currentJobs = [manual.file];
       const chosen = (manual.personas ?? []).map((id) => runnable.find((p) => p.id === id)).filter(Boolean);
       log(`manual: ${chosen.map((p) => p.id).join(', ') || 'nothing runnable'}`);
@@ -572,6 +583,7 @@ async function runQueue(personas) {
     if (releases.length) {
       dropJobs(queueDir, releases.filter((r) => r.superseded));
       const job = releases.find((r) => !r.superseded);
+      if (!(await take([job])).length) continue;
       currentJobs = [job.file];
       await runRelease(job, runnable, personas);
       dropJobs(queueDir, [job]);
@@ -579,7 +591,7 @@ async function runQueue(personas) {
       setStatus('idle');
       continue;
     }
-    const jobs = readQueue(queueDir);
+    const jobs = await take(readQueue(queueDir));
     currentJobs = jobs.map((j) => j.file);
     // Before any wait for the limit: the replays need no model, and a deploy is
     // when a fix arrives. Without a deploy this catches issues moved by hand.
@@ -685,5 +697,6 @@ async function runRelease(job, runnable, personas) {
 
 main().catch((e) => {
   console.error(e);
+  if (flag('from-queue')) noteFailure(QUEUE, currentJobs, e?.message ?? e);
   process.exitCode = 1;
 });

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { combineJobs, describeFocus, dropJobs, extractPlan, readQueue } from '../lib/planner.mjs';
+import { combineJobs, describeFocus, dropJobs, extractPlan, MAX_ATTEMPTS, noteFailure, readQueue, takeJobs } from '../lib/planner.mjs';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'qa-queue-'));
 writeFileSync(path.join(dir, '20261104T100000Z-aaaaaaaaaaaa.txt'), 'first');
@@ -22,4 +22,26 @@ assert.equal(plan.ui, true);
 assert.match(describeFocus(plan), /- Коллекция: открыть\. Что поменялось: вёрстка\./);
 assert.equal(describeFocus({ focus: [] }), '');
 assert.equal(extractPlan('нет плана'), null);
+
+// A job that crashes the worker is set aside, and the one behind it still runs.
+const q = path.join(mkdtempSync(path.join(tmpdir(), 'qa-attempts-')), 'queue');
+mkdirSync(q);
+const [bad, good] = ['20261106T100000Z-aaaaaaaaaaaa.txt', '20261108T100000Z-bbbbbbbbbbbb.txt'];
+writeFileSync(path.join(q, bad), 'x');
+for (let i = 0; i < MAX_ATTEMPTS; i++) {
+  assert.deepEqual(takeJobs(q, readQueue(q)).run.map((j) => j.file), [bad]);
+  noteFailure(q, [bad], 'spawn E2BIG');
+}
+writeFileSync(path.join(q, good), 'y');
+const round = takeJobs(q, readQueue(q));
+assert.deepEqual(round.run.map((j) => j.file), [good]);
+assert.deepEqual(round.parked, [{ file: bad, error: 'spawn E2BIG' }]);
+assert.deepEqual(readdirSync(q), [good]);
+assert.ok(existsSync(path.join(`${q}-failed`, bad)));
+// A finished job starts from zero if the same name comes back.
+dropJobs(q, round.run);
+takeJobs(q, readQueue(q));
+writeFileSync(path.join(q, good), 'y');
+for (let i = 0; i < MAX_ATTEMPTS; i++) assert.equal(takeJobs(q, readQueue(q)).run.length, 1);
+assert.equal(takeJobs(q, readQueue(q)).run.length, 0);
 console.log('planner ok');
