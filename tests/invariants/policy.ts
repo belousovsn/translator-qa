@@ -66,6 +66,8 @@ export const FILED: Array<Exception & { issue: string }> = [
     { place: 'words-tree-builder', rule: 'break', where: 'card-main', why: 'cards of the tray', issue: '#1034' },
     { place: 'mirror-decks', rule: 'break', why: 'both sides of a card and the prompt', issue: '#1034' },
     { place: 'word-pong', rule: 'break', where: 'card-word', why: 'cards of the player', issue: '#1034' },
+    { place: 'word-pong', rule: 'break', where: 'review-word', why: 'the review after a match', issue: '#1034' },
+    { place: 'deckjong', rule: 'break', where: 'tile-label', why: 'tiles', issue: '#1034' },
 ]
 
 const matches = (e: Exception, place: string, f: Finding) =>
