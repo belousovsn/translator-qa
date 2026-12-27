@@ -68,6 +68,7 @@ export const FILED: Array<Exception & { issue: string }> = [
     { place: 'word-pong', rule: 'break', where: 'card-word', why: 'cards of the player', issue: '#1034' },
     { place: 'word-pong', rule: 'break', where: 'review-word', why: 'the review after a match', issue: '#1034' },
     { place: 'deckjong', rule: 'break', where: 'tile-label', why: 'tiles', issue: '#1034' },
+    { place: 'words-and-dungeons', rule: 'break', where: 'card-word', why: 'cards, in a browser with no hyphenation for the language', issue: '#1034' },
 ]
 
 const matches = (e: Exception, place: string, f: Finding) =>
