@@ -10,6 +10,7 @@
     "test:guest": "playwright test --project=chromium tests/unauth/translator.spec.ts tests/translation tests/onboarding",
     "test:smoke": "playwright test --project=chromium --grep @smoke",
     "test:auth": "playwright test --project=auth-tests",
+    "test:invariants": "playwright test --project=invariants --workers=3",
     "test:ui": "playwright test --ui",
     "test:headed": "playwright test --headed",
     "report": "playwright show-report",

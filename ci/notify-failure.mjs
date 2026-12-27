@@ -13,6 +13,7 @@ const MAX_LINE = 180;
 const SUITES = [
   { file: 'ci-results/safe.json', label: 'без входа' },
   { file: 'ci-results/auth.json', label: 'с аккаунтом' },
+  { file: 'ci-results/invariants.json', label: 'слова и чтения' },
 ];
 
 const STEP_NAMES = {
@@ -21,6 +22,7 @@ const STEP_NAMES = {
   install: 'установка браузера',
   safe: 'тесты без входа',
   auth: 'тесты с аккаунтом',
+  invariants: 'проверка слов и чтений',
 };
 
 const stripAnsi = (s) => s.replace(/\u001b\[[0-9;]*m/g, '');

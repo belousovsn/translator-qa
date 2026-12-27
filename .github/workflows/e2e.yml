@@ -119,3 +119,57 @@ jobs:
           path: playwright-report/
           if-no-files-found: ignore
           retention-days: 7
+
+  # Rules every screen must keep, for all languages and games (tests/invariants).
+  # A job of its own: it is long, and a red rule must not hide the suite's result.
+  invariants:
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    # After the suite, so the two do not load the small test server together.
+    needs: e2e
+    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    env:
+      TEST_BASE_URL: ${{ secrets.TEST_BASE_URL }}
+      ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - id: deps
+        run: npm ci
+
+      - name: Install Playwright browser
+        id: install
+        shell: bash
+        run: mkdir -p ci-results && npx playwright install --with-deps chromium 2>&1 | tee ci-results/install.log
+
+      - name: Check words and readings on every screen
+        id: invariants
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ci-results/invariants.json
+        run: npm run test:invariants -- --reporter=html,json
+
+      - name: Tell Sergey in Telegram what failed
+        if: ${{ failure() }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_EVENT: ${{ github.event_name }}
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: node ci/notify-failure.mjs
+
+      # The report lists every screen and finding, also the filed ones. It is text only, so it is small.
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: invariants-report
+          path: playwright-report/
+          if-no-files-found: ignore
+          retention-days: 7
