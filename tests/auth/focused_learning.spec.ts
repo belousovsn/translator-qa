@@ -122,11 +122,8 @@ test.describe('Focused learning (game study set)', () => {
         // Only the 3 eligible Armenian cards — the Greek card and the card
         // without a word id are filtered out of the mixed collection.
         await expect(page.locator(picker.options)).toHaveCount(3)
-        await expect(page.locator(picker.options)).toContainText([
-            'apple -> խնձոր',
-            'bread -> հաց',
-            'water -> ջուր',
-        ])
+        await expect(page.locator(`${picker.options} .game-study-card-term`)).toHaveText(['խնձոր', 'հաց', 'ջուր'])
+        await expect(page.locator(`${picker.options} .game-study-card-meta`)).toContainText(['apple', 'bread', 'water'])
         await expect(page.locator('#gameStudyPickerList')).not.toContainText('σκύλος')
         await expect(page.locator('#gameStudyPickerList')).not.toContainText('legacy')
     })
@@ -136,8 +133,9 @@ test.describe('Focused learning (game study set)', () => {
         await injectTestGame(page, 2)
         await gotoGames(page)
 
-        // Switching to "Selected cards" with nothing chosen opens the picker.
-        await page.locator('[data-game-study-mode="cards"]').click()
+        // With nothing chosen "My selection" is hidden: it would open the same picker as this button.
+        await expect(page.locator('[data-game-study-mode="cards"]')).toBeHidden()
+        await page.locator('#gameStudyEdit').click()
         await expect(page.locator(picker.modal)).toBeVisible()
 
         await page.locator(picker.checkbox('hy-apple')).check()

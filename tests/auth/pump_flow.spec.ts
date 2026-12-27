@@ -86,8 +86,9 @@ test('pump done state points learners to the packs sheet', async ({ page }) => {
     const translatorPage = new TranslatorPage(page)
 
     await mockLearningInitialize(page)
+    // Every word of the one pack is saved. Without a pack the message is a different one.
     await page.route('**/api/pump/status**', route =>
-        route.fulfill({ status: 200, body: JSON.stringify(pumpStatus(0, 0)) }),
+        route.fulfill({ status: 200, body: JSON.stringify(pumpStatus(2, 2)) }),
     )
     await page.route('**/api/pump/next**', route =>
         route.fulfill({ status: 200, body: JSON.stringify({ done: true, totalRemaining: 0 }) }),
