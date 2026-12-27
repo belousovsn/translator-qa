@@ -51,6 +51,7 @@ tests/
   auth/           # authenticated journeys (use the disposable account)
   api/            # API-level contract & smoke tests
   seo/            # public, indexable page contracts
+  invariants/     # rules every screen must keep, for all languages and games
   mocks/          # shared response fixtures used to make UI tests deterministic
   fixtures/       # generated binary fixtures (e.g. a real .apkg for the Anki import tests)
   auth.setup.ts          # Playwright setup project: signs in once, saves storage state
@@ -65,6 +66,10 @@ The Playwright **projects** map to how you'd select tests:
   onboarding, and API suites). This is what `npm run test:safe` runs.
 - `auth-tests` — authenticated journeys; depends on `auth-setup` and runs the
   `cards-auth-cleanup` teardown afterwards.
+
+- `invariants` — two rules checked on every screen: a word is never cut between two lines
+  without a hyphen, and a word in a script the learner may not read has its reading next to it.
+  See below.
 
 > **First-run overlays.** Two modals stand between a fresh browser and the app, and both
 > intercept pointer events. The first is the concept screen plus study-language picker
@@ -101,6 +106,7 @@ npm run test          # full suite
 npm run test:safe     # everything except authenticated journeys (chromium project)
 npm run test:guest    # only fully mocked, sign-in-free specs (no credentials needed)
 npm run test:auth     # authenticated journeys (uses the disposable account)
+npm run test:invariants  # words and readings, all languages and games (needs ADMIN_API_KEY)
 npm run test:ui       # Playwright UI mode
 npm run test:headed   # headed browser
 npm run report        # open the last HTML report
@@ -114,15 +120,30 @@ post-sign-in content-load checks), so it expects `TEST_EMAIL` / `TEST_PASSWORD`.
 authenticated tests sign in with the `.env` account and the `cards-auth-cleanup` teardown
 removes any cards they create.
 
+### Words and readings on every screen
+
+`tests/invariants` creates a disposable account for each language pair, gives it the longest
+words of the public decks, reads the app's tabs on a phone screen, then opens every game of
+the registry and plays it blindly for 14 steps. Games for two are played by two accounts.
+A game added to the registry is checked without changes here. A language the site opens and
+`PAIRS` does not list fails the run.
+
+`tests/invariants/policy.ts` holds the exceptions. `BY_DESIGN` names the places that hide a
+reading on purpose, with the reason. `FILED` names bugs that have an issue: they are in the
+report but do not fail the run. Remove the line when the issue is closed.
+
+Text drawn on a canvas (Skyword's clouds) is not seen by these checks.
+
 ## Continuous integration
 
-[`.github/workflows/e2e.yml`](.github/workflows/e2e.yml) has two jobs:
+[`.github/workflows/e2e.yml`](.github/workflows/e2e.yml) has three jobs:
 
 - **typecheck** — runs `npm run typecheck` on every push and pull request. Fast, needs no
   secrets, and catches type regressions before they reach the nightly run.
 - **e2e** — runs the suite (`test:safe`, then `test:auth` when account creds are present)
   against `TEST_BASE_URL` on a nightly schedule and on manual dispatch, and uploads the
   Playwright HTML report as an artifact.
+- **invariants** — runs `test:invariants` after **e2e**, on the same schedule.
 
 Configure these repository secrets: `TEST_BASE_URL`, `TEST_EMAIL`, `TEST_PASSWORD`, and
 (optionally) `ADMIN_API_KEY`.

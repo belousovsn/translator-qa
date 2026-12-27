@@ -70,8 +70,16 @@ export default defineConfig({
     {
       name: 'chromium',
       testDir: './tests',
-      testIgnore: '**/auth/**',
+      testIgnore: ['**/auth/**', '**/invariants/**'],
       use: { ...devices['Desktop Chrome'] },
+    },
+    // Rules that hold on every screen, for all languages and games. Its own project:
+    // it takes about 20 minutes and creates disposable accounts.
+    {
+      name: 'invariants',
+      testDir: './tests/invariants',
+      retries: 0,
+      use: { ...devices['Desktop Chrome'], trace: 'off', video: 'off', screenshot: 'off' },
     },
     /*
     {
