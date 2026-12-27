@@ -56,11 +56,14 @@ export function scanFrame(frame: Frame, input: ScanInput): Promise<{ findings: F
             const range = document.createRange()
             range.selectNodeContents(node)
             const box = range.getBoundingClientRect()
-            if (box.width > 1 && box.height > 1 && el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) drawn.push({ node, el, text: node.data })
-            if (visible(el, box)) texts.push({ node, el, text: node.data })
+            // A soft hyphen is not a letter: with it the word would not be found among the words of the account.
+            const letters = node.data.replaceAll('\u00ad', '')
+            if (box.width > 1 && box.height > 1 && el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) drawn.push({ node, el, text: letters })
+            if (visible(el, box)) texts.push({ node, el, text: letters })
         }
 
-        for (const { node, el, text } of texts) {
+        for (const { node, el } of texts) {
+            const text = node.data
             for (const m of text.matchAll(/[\p{L}\p{M}\p{N}'’\u00ad]+/gu)) {
                 const word = m[0]
                 const len = [...word].length
