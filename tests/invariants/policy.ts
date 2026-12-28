@@ -58,7 +58,6 @@ export const BY_DESIGN: Exception[] = [
 
 /** Bugs filed in belousovsn/Translator-app. Remove a line when its bug is fixed: from then on the check guards the fix. */
 export const FILED: Array<Exception & { issue: string }> = [
-    { place: 'word-quiz', rule: 'reading', where: 'card-back', why: 'the back of a wrong card', issue: '#1033' },
     { place: 'deckjong', rule: 'reading', why: 'tiles', issue: '#1033' },
     { place: 'canon-potato', rule: 'reading', why: 'words of the field and of the missed list', issue: '#1033' },
     { place: 'word-pong', rule: 'reading', why: 'cards, hints and the review', issue: '#1033' },
