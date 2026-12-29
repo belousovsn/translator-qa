@@ -57,11 +57,7 @@ export const BY_DESIGN: Exception[] = [
 ]
 
 /** Bugs filed in belousovsn/Translator-app. Remove a line when its bug is fixed: from then on the check guards the fix. */
-export const FILED: Array<Exception & { issue: string }> = [
-    { place: 'lexispy', rule: 'reading', why: 'the secret word', issue: '#1033' },
-    { place: 'paper-serenade', rule: 'reading', where: 'title > span.sung', why: 'names of songs', issue: '#1033' },
-    { place: 'paper-serenade', rule: 'reading', where: 'button.choice', why: 'answers to choose from', issue: '#1033' },
-]
+export const FILED: Array<Exception & { issue: string }> = []
 
 const matches = (e: Exception, place: string, f: Finding) =>
     e.place === place && e.rule === f.rule && (!e.where || f.where.includes(e.where))
