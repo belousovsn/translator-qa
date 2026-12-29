@@ -22,20 +22,29 @@ export const fits = (game: Game, base: string, study: string) =>
 const OVERLAY = '#gameOverlay:not(.hidden) #gameFrame'
 
 async function frameOf(page: Page): Promise<Frame | string> {
-    const frame = await (await page.locator(OVERLAY).elementHandle())!.contentFrame()
-    if (!frame) return 'no frame'
-    await frame.waitForLoadState('domcontentloaded').catch(() => undefined)
-    return frame
+    // The app replaces the frame when a game is opened again, so take the one that stays.
+    for (let i = 0; i < 5; i++) {
+        const frame = await (await page.locator(OVERLAY).elementHandle({ timeout: 5000 }).catch(() => null))?.contentFrame()
+        await frame?.waitForLoadState('domcontentloaded').catch(() => undefined)
+        await page.waitForTimeout(700)
+        if (frame && !frame.isDetached()) return frame
+    }
+    return 'no frame'
 }
 
-/** Presses whichever of these buttons is on screen until the condition holds. */
+/**
+ * Presses whichever of these buttons is on screen until the condition holds. The same button
+ * again only after 4 s: a second press while the game loads makes the app load it twice.
+ */
 async function pressUntil(page: Page, selectors: string[], done: () => Promise<boolean>, ms = 25_000): Promise<boolean> {
+    const pressed = new Map<string, number>()
     for (const until = Date.now() + ms; Date.now() < until;) {
         if (await done().catch(() => false)) return true
         for (const selector of selectors) {
+            if (Date.now() - (pressed.get(selector) ?? 0) < 4000) continue
             const button = page.locator(selector)
             if (await button.isVisible().catch(() => false) && await button.isEnabled().catch(() => false)) {
-                await button.click({ timeout: 2000 }).catch(() => undefined)
+                await button.click({ timeout: 2000 }).then(() => pressed.set(selector, Date.now()), () => undefined)
             }
         }
         await page.waitForTimeout(300)
