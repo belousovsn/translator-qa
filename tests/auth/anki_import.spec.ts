@@ -345,7 +345,7 @@ test('previews subsets, commits, renders private media, and explains a duplicate
     await expect(page.locator('.anki-import-count--new strong')).toHaveText('3')
     await expect(page.locator('.anki-import-skipped')).toContainText('looks like a sentence')
     await expect(page.locator('.anki-import-info')).toContainText('catalog-unmatched')
-    await expect(page.locator('.anki-component-coverage')).toContainText('Memdecks adds')
+    await expect(page.locator('.anki-component-coverage')).toContainText('MemDecks adds')
 
     await page.locator('#ankiImportDeckTitle').fill('Travel words')
     await page.locator('#ankiImportCommit').click()
