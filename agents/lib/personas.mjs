@@ -1,6 +1,15 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
+// What a persona opens on the stand: the website, or the iPhone app built for browsers
+// (Translator-app#1107), which the deploy to test puts under its own path.
+const TARGETS = { site: '', app: '/app-preview' };
+
+export const isAppPersona = (persona) => persona.target === 'app';
+
+/** The address a persona starts at. */
+export const startUrl = (persona, baseUrl) => baseUrl + TARGETS[persona.target ?? 'site'];
+
 // A persona file is Markdown with a small `key: value` front matter.
 export function parsePersona(file) {
   const text = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
@@ -14,6 +23,7 @@ export function parsePersona(file) {
   for (const key of ['id', 'name', 'device', 'locale', 'account']) {
     if (!meta[key]) throw new Error(`${file}: missing "${key}"`);
   }
+  if (!Object.hasOwn(TARGETS, meta.target ?? 'site')) throw new Error(`${file}: unknown target "${meta.target}"`);
   return { ...meta, body: m[2].trim(), file };
 }
 

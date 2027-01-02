@@ -36,7 +36,7 @@ import { playScenario } from './lib/replay.mjs';
 import { buildRepro, checkFixes, describeChecks, loadScenario, publishRepro, runStart } from './lib/repro.mjs';
 import { describeSelfcheck, gradeSelfcheck, pickPlants, plantScript, SELF_GOALS } from './lib/selfcheck.mjs';
 import { sendTelegram, summarize } from './lib/notify.mjs';
-import { ACCOUNTS, isRunnable, loadPersonas, SECRETS_FILE } from './lib/personas.mjs';
+import { ACCOUNTS, isAppPersona, isRunnable, loadPersonas, SECRETS_FILE, startUrl } from './lib/personas.mjs';
 import { createFreshAccount, deleteFreshAccount, describeSnapshot, leftoverCards, readSecrets, snapshotAccounts, sweepFreshAccounts } from './lib/accounts.mjs';
 import { REPORT_START, buildPrompt, extractReport } from './lib/prompt.mjs';
 import { listRuns, pendingFindings, prunableRuns, renderSite } from './lib/site.mjs';
@@ -277,7 +277,8 @@ async function runPersona(base, deploy = null, release = null, { selfcheck = fal
   if (accountState.length) log(`${persona.id}: ${accountState.join(' | ')}`);
   const prompt = buildPrompt({
     persona,
-    baseUrl: BASE_URL,
+    baseUrl: startUrl(persona, BASE_URL),
+    target: isAppPersona(persona) ? readFileSync(path.join(here, 'app.md'), 'utf8') : '',
     rules: readFileSync(path.join(here, 'rules.md'), 'utf8'),
     accepted: known(),
     plan,
@@ -394,7 +395,7 @@ function pruneSelfchecks() {
 
 async function runSelfcheck(personas, id = null) {
   // Guests only: planted errors on a living account would leave real traces in it.
-  const guests = personas.filter((p) => p.account === 'guest');
+  const guests = personas.filter((p) => p.account === 'guest' && !isAppPersona(p));
   const seed = Number(flagValue('seed') ?? Math.floor(Date.now() / 1000));
   const base = id ? guests.find((p) => p.id === id) : guests[seed % guests.length];
   if (!base) throw new Error(`self-check needs a guest persona: ${guests.map((p) => p.id).join(', ')}`);
@@ -585,7 +586,8 @@ async function runQueue(personas) {
       const job = releases.find((r) => !r.superseded);
       if (!(await take([job])).length) continue;
       currentJobs = [job.file];
-      await runRelease(job, runnable, personas);
+      // The app reaches people through the App Store, not with this PR.
+      await runRelease(job, runnable.filter((p) => !isAppPersona(p)), personas);
       dropJobs(queueDir, [job]);
       currentJobs = [];
       setStatus('idle');
