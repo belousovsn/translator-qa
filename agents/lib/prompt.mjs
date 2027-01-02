@@ -35,10 +35,11 @@ export const REPORT_END = 'REPORT>>>';
 // Builds the task for one persona run. The persona plays a user, performs the
 // planned environment events, judges what it sees by the shared rules, and ends
 // with one JSON report that the runner parses.
-export function buildPrompt({ persona, baseUrl, rules, accepted, plan, maxActions, focus = '', accountState = [] }) {
+export function buildPrompt({ persona, baseUrl, rules, accepted, plan, maxActions, focus = '', accountState = [], target = '' }) {
   return `Ты тестировщик, который играет роль пользователя приложения MemDecks на тестовом стенде ${baseUrl}. У тебя есть браузер через инструменты browser_*. Других инструментов нет и не нужно.
 
-# Твоя роль
+${target ? `${target}
+` : ''}# Твоя роль
 
 ${persona.name}. Устройство: ${persona.device}${persona.browser === 'webkit' ? ' (движок Safari)' : ''}. Язык браузера: ${persona.locale}. Тема: ${persona.colorScheme ?? 'light'}. ${persona.account === 'guest' ? 'Аккаунта нет, ты гость.' : ''}
 
